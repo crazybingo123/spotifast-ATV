@@ -19,6 +19,7 @@ data class TvCard(
     val subtitle: String,
     val uri: String,
     val artColor: Color,
+    val artUrl: String? = null,
 )
 
 data class TvShelf(
@@ -105,7 +106,9 @@ fun parseTvSettings(raw: String): TvSettingsState = try {
 
 data class TvSnapshot(
     val signedIn: Boolean = false,
+    val playbackReady: Boolean = false,
     val demoMode: Boolean = true,
+    val demoMuted: Boolean = false,
     val isPlaying: Boolean = false,
     val shuffle: Boolean = false,
     val repeatMode: String = "off",
@@ -156,6 +159,7 @@ private fun parseCard(obj: JSONObject): TvCard = TvCard(
     subtitle = obj.optString("subtitle"),
     uri = obj.optString("uri"),
     artColor = parseColorHex(obj.optString("art_color"), Color(0xFF1DB954)),
+    artUrl = obj.optString("art_url").takeIf { it.isNotBlank() && it != "null" },
 )
 
 private fun parseCards(arr: JSONArray?): List<TvCard> {
@@ -249,7 +253,9 @@ fun parseTvSnapshot(raw: String): TvSnapshot = try {
 
     TvSnapshot(
         signedIn = o.optBoolean("signed_in", false),
+        playbackReady = o.optBoolean("playback_ready", false),
         demoMode = o.optBoolean("demo_mode", true),
+        demoMuted = o.optBoolean("demo_muted", false),
         isPlaying = o.optBoolean("is_playing", false),
         shuffle = o.optBoolean("shuffle", false),
         repeatMode = o.optString("repeat_mode", "off"),

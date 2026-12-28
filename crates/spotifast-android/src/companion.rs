@@ -54,6 +54,7 @@ pub trait CompanionCallbacks: Send + Sync + 'static {
 
 struct SharedCompanion {
     token: String,
+    pairing_code: String,
     expected_host: String,
     expected_origin: String,
     expires_at: Instant,
@@ -67,6 +68,7 @@ pub struct CompanionHandle {
     pub info: CompanionInfo,
     cancel_tx: watch::Sender<bool>,
     shared: Arc<SharedCompanion>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl CompanionHandle {
@@ -87,12 +89,15 @@ impl CompanionHandle {
 
     pub fn stop(&self) {
         let _ = self.cancel_tx.send(true);
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl Drop for CompanionHandle {
     fn drop(&mut self) {
-        let _ = self.cancel_tx.send(true);
+        self.stop();
     }
 }
 
@@ -156,6 +161,7 @@ pub fn start_companion(
 
     let shared = Arc::new(SharedCompanion {
         token,
+        pairing_code: pairing_code.clone(),
         expected_host: host_header.clone(),
         expected_origin,
         expires_at,
@@ -171,7 +177,7 @@ pub fn start_companion(
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let server_shared = Arc::clone(&shared);
 
-    std::thread::Builder::new()
+    let thread_handle = std::thread::Builder::new()
         .name("spotifast-companion".to_string())
         .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -224,6 +230,7 @@ pub fn start_companion(
         },
         cancel_tx,
         shared,
+        thread: Mutex::new(Some(thread_handle)),
     })
 }
 
@@ -385,15 +392,85 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
         .await;
     }
 
+    // Manual 6-character pairing-code handshake for users who type http://<tv-ip>:8990/
+    if method == "POST" && path == "/pair-code" {
+        if !valid_origin(&headers, &shared.expected_origin) {
+            return write_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                "",
+                b"Invalid Origin",
+            )
+            .await;
+        }
+        let content_len: usize = header_value(&headers, "content-length")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+            .min(1024);
+        let mut body = Vec::with_capacity(content_len);
+        body.extend_from_slice(&already_body[..already_body.len().min(content_len)]);
+        while body.len() < content_len {
+            let need = (content_len - body.len()).min(1024);
+            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp[..need]))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        if !ct_eq(&code, &shared.pairing_code) {
+            write_json(
+                &mut stream,
+                "403 Forbidden",
+                serde_json::json!({"ok": false, "error": "Invalid pairing code"}),
+            )
+            .await;
+            return Ok(());
+        }
+        let cookie = format!(
+            "Set-Cookie: {COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+            shared.token
+        );
+        let ok_body = b"{\"ok\":true}";
+        return write_response(
+            &mut stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &cookie,
+            ok_body,
+        )
+        .await;
+    }
+
     // All other routes require the pairing cookie.
     let authed = cookie_token(&headers).is_some_and(|t| ct_eq(&t, &shared.token));
     if !authed {
+        if method == "GET" && (path == "/" || path == "/index.html") {
+            return write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "",
+                PAIR_CODE_HTML.as_bytes(),
+            )
+            .await;
+        }
         return write_response(
             &mut stream,
             "401 Unauthorized",
             "text/plain",
             "",
-            b"Scan the TV QR code to pair",
+            b"Scan the TV QR code or enter the pairing code at /",
         )
         .await;
     }
@@ -774,9 +851,66 @@ async function uploadPreset(){
 </html>
 "#;
 
+const PAIR_CODE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pair with Spotifast TV</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#121214;color:#f2f2f5;margin:0;padding:24px;max-width:440px;margin-inline:auto}
+  h1{font-size:22px;margin:0 0 10px}
+  .card{background:#1a1a1f;border:1px solid #2b2b33;border-radius:14px;padding:20px;margin-top:16px}
+  input{width:100%;box-sizing:border-box;background:#101014;color:#fff;border:1px solid #383842;border-radius:10px;padding:14px;font-size:22px;letter-spacing:4px;text-transform:uppercase;text-align:center;margin:12px 0}
+  button{width:100%;background:#1db954;color:#0a0a0c;border:none;border-radius:999px;padding:12px 16px;font-size:15px;font-weight:700;cursor:pointer}
+  .muted{color:#a0a0ac;font-size:13px;margin:0}
+  #msg{margin-top:12px;font-size:13px;color:#ff8a8a}
+</style>
+</head>
+<body>
+<h1>Spotifast TV</h1>
+<p class="muted">Enter the 6-character pairing code shown on your TV.</p>
+<div class="card">
+  <input id="code" maxlength="6" autocomplete="off" placeholder="XXXXXX">
+  <button onclick="pair()">Pair TV</button>
+  <div id="msg"></div>
+</div>
+<script>
+async function pair(){
+  const code = document.getElementById('code').value.trim().toUpperCase();
+  const r = await fetch('/pair-code',{method:'POST',headers:{'Content-Type':'application/json','X-Spotifast-Companion':'1'},body:JSON.stringify({code})});
+  const res = await r.json();
+  if(res.ok){ window.location.href = '/'; }
+  else { document.getElementById('msg').textContent = res.error || 'Pairing failed'; }
+}
+</script>
+</body>
+</html>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoopCallbacks;
+
+    impl CompanionCallbacks for NoopCallbacks {
+        fn on_start_web_signin(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn on_start_playback_signin(&self) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn on_submit_redirect(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_theme_uploaded(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_presets_uploaded(&self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn constant_time_compare_works() {
@@ -814,5 +948,18 @@ mod tests {
         );
         assert_eq!(sanitize_filename("cool.milk", "milk"), "cool.milk");
         assert_eq!(sanitize_filename(".hidden", "json"), "upload.json");
+    }
+
+    #[test]
+    fn stop_releases_companion_port_for_immediate_rebind() {
+        let dir = std::env::temp_dir().join(format!("spotifast-comp-test-{}", std::process::id()));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let first = start_companion(ip, dir.clone(), dir.clone(), Arc::new(NoopCallbacks))
+            .expect("initial companion bind should succeed");
+        first.stop();
+        let second = start_companion(ip, dir.clone(), dir, Arc::new(NoopCallbacks))
+            .expect("rebind after stop should succeed without EADDRINUSE");
+        assert_ne!(first.info.url, second.info.url);
+        second.stop();
     }
 }
