@@ -1,7 +1,6 @@
 package rocks.spotifast.atv.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -15,7 +14,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import rocks.spotifast.atv.NativeBridge
 
 /**
@@ -32,14 +33,20 @@ fun VisualizerBackdrop(
     var tick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
+        val tmpBars = FloatArray(19)
+        val tmpScope = FloatArray(64)
         while (true) {
-            NativeBridge.nativeSampleVisualizer(bars, scope)
+            withContext(Dispatchers.Default) {
+                NativeBridge.nativeSampleVisualizer(tmpBars, tmpScope)
+            }
+            tmpBars.copyInto(bars)
+            tmpScope.copyInto(scope)
             tick++
             delay(33) // ~30 Hz UI backdrop without taxing Compose layout
         }
     }
 
-    Canvas(modifier = modifier.fillMaxSize()) {
+    Canvas(modifier = modifier) {
         // Trigger redraw each sample tick.
         @Suppress("UNUSED_EXPRESSION")
         tick

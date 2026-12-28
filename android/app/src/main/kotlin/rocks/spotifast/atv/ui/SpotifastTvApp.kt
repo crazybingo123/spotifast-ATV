@@ -44,6 +44,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -87,6 +89,7 @@ enum class TvRoute(val label: String) {
 private data class CompanionSession(
     val url: String,
     val pairingCode: String,
+    val shortUrl: String,
 )
 
 private val EQ_FREQS = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
@@ -104,7 +107,6 @@ fun SpotifastTvApp(
     var companionSession by remember { mutableStateOf<CompanionSession?>(null) }
     var companionError by remember { mutableStateOf<String?>(null) }
     var packStatus by remember { mutableStateOf<String?>(null) }
-    var demoAudioEnabled by remember { mutableStateOf(true) }
     var lastInteractionMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
     val presetsDir = remember(filesDir) { File(filesDir, "milkdrop").apply { mkdirs() } }
@@ -146,8 +148,10 @@ fun SpotifastTvApp(
                 val info = obj.optJSONObject("info")
                 val url = info?.optString("url").orEmpty()
                 val code = info?.optString("pairing_code").orEmpty()
+                val hostHeader = info?.optString("host_header").orEmpty()
+                val shortUrl = if (hostHeader.isNotBlank()) "http://$hostHeader" else url
                 if (url.isNotBlank()) {
-                    companionSession = CompanionSession(url = url, pairingCode = code)
+                    companionSession = CompanionSession(url = url, pairingCode = code, shortUrl = shortUrl)
                     companionError = null
                 } else {
                     companionError = "Companion server did not return a pairing URL."
@@ -232,10 +236,17 @@ fun SpotifastTvApp(
         }
     }
 
-    // Return to Home automatically once Spotify sign-in succeeds.
-    LaunchedEffect(snapshot.signedIn) {
-        if (snapshot.signedIn && route == TvRoute.SIGN_IN) {
+    // Only auto-return to Home once both Step 1 (Web API) and Step 2 (Playback) are complete.
+    LaunchedEffect(snapshot.signedIn, snapshot.playbackReady) {
+        if (snapshot.signedIn && snapshot.playbackReady && route == TvRoute.SIGN_IN) {
             route = TvRoute.HOME
+        }
+    }
+
+    // Refresh live Spotify devices/friends whenever those screens open while signed in.
+    LaunchedEffect(route, snapshot.signedIn) {
+        if (snapshot.signedIn && route in setOf(TvRoute.DEVICES, TvRoute.FRIENDS)) {
+            send("refresh_data")
         }
     }
 
@@ -404,6 +415,7 @@ fun SpotifastTvApp(
                             send("select_device", id)
                         }
                     },
+                    onRefresh = { send("refresh_data") },
                     onOpenSignIn = ::openSignIn,
                 )
                 TvRoute.FRIENDS -> FriendsScreen(
@@ -415,6 +427,7 @@ fun SpotifastTvApp(
                     session = companionSession,
                     errorMessage = companionError,
                     onRestart = ::startCompanionSession,
+                    onSignOut = { send("sign_out") },
                     onBack = { route = TvRoute.HOME },
                 )
                 TvRoute.SETTINGS -> SettingsScreen(
@@ -423,15 +436,17 @@ fun SpotifastTvApp(
                     volumes = volumes,
                     presetCount = presets.size,
                     packStatus = packStatus,
-                    demoAudioEnabled = demoAudioEnabled,
+                    demoAudioEnabled = !snapshot.demoMuted,
                     companionActive = companionSession != null,
                     onSelectPalette = { name -> send("set_palette", name) },
                     onUpdateTvSettings = ::updateTvSettings,
                     onToggleDemoAudio = {
-                        val next = !demoAudioEnabled
-                        demoAudioEnabled = next
-                        scope.launch(Dispatchers.IO) {
-                            NativeBridge.nativeSetDemoMuted(!next)
+                        val nextMuted = !snapshot.demoMuted
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                NativeBridge.nativeSetDemoMuted(nextMuted)
+                            }
+                            refreshSnapshotAsync()
                         }
                     },
                     onDownloadPresets = {
@@ -451,6 +466,7 @@ fun SpotifastTvApp(
                         }
                     },
                     onOpenSignIn = ::openSignIn,
+                    onSignOut = { send("sign_out") },
                     onStopCompanion = ::stopCompanionSession,
                     onRefreshPresets = { refreshPresets() },
                 )
@@ -597,46 +613,6 @@ private fun RailIconButton(
 }
 
 @Composable
-private fun CoverArtTile(
-    color: Color,
-    title: String,
-    size: Dp,
-    cornerRadius: Dp = 8.dp,
-    modifier: Modifier = Modifier,
-) {
-    val brush = Brush.linearGradient(
-        colors = listOf(
-            color,
-            Color(
-                red = (color.red * 0.42f).coerceIn(0f, 1f),
-                green = (color.green * 0.42f).coerceIn(0f, 1f),
-                blue = (color.blue * 0.55f).coerceIn(0f, 1f),
-                alpha = 1f,
-            ),
-        ),
-    )
-    Box(
-        modifier = modifier
-            .size(size)
-            .clip(RoundedCornerShape(cornerRadius))
-            .background(brush),
-        contentAlignment = Alignment.BottomStart,
-    ) {
-        val initials = title.split(" ")
-            .filter(String::isNotBlank)
-            .take(2)
-            .joinToString("") { it.first().uppercase() }
-        Text(
-            text = initials,
-            color = Color.White.copy(alpha = 0.22f),
-            fontSize = (size.value * 0.28f).sp,
-            fontWeight = FontWeight.Black,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-        )
-    }
-}
-
-@Composable
 private fun SpotifySquareCard(
     card: TvCard,
     palette: TvThemePalette,
@@ -665,7 +641,13 @@ private fun SpotifySquareCard(
                     shape = RoundedCornerShape(10.dp),
                 ),
         ) {
-            CoverArtTile(color = card.artColor, title = card.title, size = 164.dp, cornerRadius = 10.dp)
+            CoverArtTile(
+                color = card.artColor,
+                title = card.title,
+                size = 164.dp,
+                artUrl = card.artUrl,
+                cornerRadius = 10.dp,
+            )
         }
         Spacer(modifier = Modifier.height(10.dp))
         Text(
@@ -714,7 +696,13 @@ private fun SpotifyQuickTile(
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CoverArtTile(color = card.artColor, title = card.title, size = 64.dp, cornerRadius = 8.dp)
+        CoverArtTile(
+            color = card.artColor,
+            title = card.title,
+            size = 64.dp,
+            artUrl = card.artUrl,
+            cornerRadius = 8.dp,
+        )
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = card.title,
@@ -1089,6 +1077,7 @@ private fun NowPlayingScreen(
                     color = palette.accent,
                     title = track?.title ?: "Spotifast",
                     size = if (showQueue) 210.dp else 256.dp,
+                    artUrl = track?.artUrl,
                     cornerRadius = 12.dp,
                 )
 
@@ -1265,12 +1254,15 @@ private fun SignInScreen(
     session: CompanionSession?,
     errorMessage: String?,
     onRestart: () -> Unit,
+    onSignOut: () -> Unit,
     onBack: () -> Unit,
 ) {
     val palette = snapshot.theme
+    val fullyConnected = snapshot.signedIn && snapshot.playbackReady
+
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1278,15 +1270,20 @@ private fun SignInScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (snapshot.signedIn) "Spotify Account" else "Sign in to Spotify",
+                text = if (fullyConnected) "Spotify Account" else "Sign in to Spotify",
                 color = palette.text,
                 fontSize = 30.sp,
                 fontWeight = FontWeight.Bold,
             )
-            TvButton("Back", palette, onClick = onBack)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (snapshot.signedIn) {
+                    TvButton("Sign out", palette, onClick = onSignOut)
+                }
+                TvButton(if (fullyConnected) "Done" else "Back", palette, primary = fullyConnected, onClick = onBack)
+            }
         }
 
-        if (snapshot.signedIn) {
+        if (fullyConnected) {
             Column(
                 modifier = Modifier
                     .clip(RoundedCornerShape(16.dp))
@@ -1296,9 +1293,14 @@ private fun SignInScreen(
             ) {
                 Text(snapshot.authStatus, color = palette.accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Your TV is connected to Spotify. You can also use the Phone Companion anytime to upload custom themes or MilkDrop presets.",
-                    color = palette.muted,
+                    "Step 1 (Spotify Web API) and Step 2 (Playback & Spotify Connect) are both connected.",
+                    color = palette.text,
                     fontSize = 14.sp,
+                )
+                Text(
+                    "You can also keep the Phone Companion open to upload custom themes or MilkDrop presets.",
+                    color = palette.muted,
+                    fontSize = 13.sp,
                 )
             }
         } else {
@@ -1317,11 +1319,11 @@ private fun SignInScreen(
                     if (session != null) {
                         QrCodeView(content = session.url, size = 240.dp)
                         Text(
-                            text = "Pairing code: ${session.pairingCode}",
+                            text = "Code: ${session.pairingCode}",
                             color = palette.text,
-                            fontSize = 16.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 2.sp,
+                            letterSpacing = 3.sp,
                         )
                     } else {
                         Box(
@@ -1341,31 +1343,47 @@ private fun SignInScreen(
                     }
                 }
 
-                // Right: Clear 3-step instructions + live status
+                // Right: Clear 2-step progress + instructions + manual pairing URL
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        text = "Scan with your phone",
+                        text = if (snapshot.signedIn) "Almost done — finish Step 2 on your phone" else "Scan with your phone",
                         color = Color.White,
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                     )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = if (snapshot.signedIn) "✓ Step 1: Web API" else "○ Step 1: Web API",
+                            color = if (snapshot.signedIn) palette.accent else palette.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (snapshot.playbackReady) "✓ Step 2: Playback & Connect" else "○ Step 2: Playback & Connect",
+                            color = if (snapshot.playbackReady) palette.accent else palette.muted,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
                     Text(
-                        text = "1. Make sure your phone is on the same Wi-Fi network as this TV.",
+                        text = "1. Connect your phone to the same Wi-Fi network as this TV.",
                         color = palette.text,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                     )
                     Text(
-                        text = "2. Point your phone's camera at the QR code to open the Spotifast sign-in page.",
+                        text = "2. Scan the QR code, or open the short address below and enter the 6-character code.",
                         color = palette.text,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                     )
                     Text(
-                        text = "3. Complete Spotify authorization on your phone — this TV signs in automatically.",
+                        text = "3. Complete both Step 1 and Step 2 in the browser — this TV connects automatically.",
                         color = palette.text,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                     )
 
                     session?.let { s ->
@@ -1376,9 +1394,9 @@ private fun SignInScreen(
                                 .background(Color.White.copy(alpha = 0.06f))
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                         ) {
-                            Text("Or open this URL in your phone's browser:", color = palette.muted, fontSize = 12.sp)
+                            Text("Manual address (enter code ${s.pairingCode}):", color = palette.muted, fontSize = 12.sp)
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text(s.url, color = palette.accent, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(s.shortUrl, color = palette.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -1390,6 +1408,9 @@ private fun SignInScreen(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         TvButton("Refresh QR Code", palette, primary = session == null, onClick = onRestart)
+                        if (snapshot.signedIn) {
+                            TvButton("Continue without local playback", palette, onClick = onBack)
+                        }
                     }
                 }
             }
@@ -1465,11 +1486,21 @@ private fun EqualizerScreen(
 private fun DevicesScreen(
     snapshot: TvSnapshot,
     onSelect: (String) -> Unit,
+    onRefresh: () -> Unit,
     onOpenSignIn: () -> Unit,
 ) {
     val palette = snapshot.theme
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text("Connect to a device", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Connect to a device", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            if (snapshot.signedIn) {
+                TvButton("Refresh", palette, onClick = onRefresh)
+            }
+        }
         snapshot.devices.forEach { d ->
             val needsSignIn = !snapshot.signedIn && d.id != "local-tv"
             TvButton(
@@ -1482,6 +1513,16 @@ private fun DevicesScreen(
                 primary = d.active || needsSignIn,
                 onClick = { if (needsSignIn) onOpenSignIn() else onSelect(d.id) },
             )
+        }
+        if (snapshot.signedIn && snapshot.devices.isEmpty()) {
+            Text(
+                text = "No Spotify Connect devices found yet. Start Spotify on a device or finish Step 2 playback authorization.",
+                color = palette.muted,
+                fontSize = 14.sp,
+            )
+            if (!snapshot.playbackReady) {
+                TvButton("Finish Playback Authorization", palette, primary = true, onClick = onOpenSignIn)
+            }
         }
         if (!snapshot.signedIn) {
             Text(
@@ -1538,6 +1579,7 @@ private fun SettingsScreen(
     onToggleDemoAudio: () -> Unit,
     onDownloadPresets: () -> Unit,
     onOpenSignIn: () -> Unit,
+    onSignOut: () -> Unit,
     onStopCompanion: () -> Unit,
     onRefreshPresets: () -> Unit,
 ) {
@@ -1562,6 +1604,9 @@ private fun SettingsScreen(
                     primary = !snapshot.signedIn,
                     onClick = onOpenSignIn,
                 )
+                if (snapshot.signedIn) {
+                    TvButton("Sign out", palette, onClick = onSignOut)
+                }
                 if (companionActive) {
                     TvButton("Stop Pairing Server", palette, onClick = onStopCompanion)
                 }
@@ -1604,6 +1649,13 @@ private fun SettingsScreen(
                         else -> "p720"
                     }
                     onUpdateTvSettings(tvSettings.copy(milkdropRenderScale = next))
+                }
+                TvButton(
+                    label = "Auto-Skip Slow: ${if (tvSettings.milkdropAutoSkipSlowPresets) "On" else "Off"}",
+                    palette = palette,
+                    primary = tvSettings.milkdropAutoSkipSlowPresets,
+                ) {
+                    onUpdateTvSettings(tvSettings.copy(milkdropAutoSkipSlowPresets = !tvSettings.milkdropAutoSkipSlowPresets))
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
@@ -1666,7 +1718,18 @@ private fun MilkDropFullScreen(
     var presetLocked by remember { mutableStateOf(false) }
     var pillText by remember { mutableStateOf<String?>(null) }
     var surfaceRef by remember { mutableStateOf<MilkDropSurfaceView?>(null) }
+    val focusRequester = remember { FocusRequester() }
 
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+    BackHandler {
+        when {
+            lyricsOverlay -> lyricsOverlay = false
+            hudVisible -> hudVisible = false
+            else -> onExit()
+        }
+    }
     LaunchedEffect(hudVisible) {
         if (hudVisible) {
             delay(5000)
@@ -1694,6 +1757,7 @@ private fun MilkDropFullScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false

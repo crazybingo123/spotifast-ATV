@@ -159,6 +159,19 @@ pub fn start(with_audio: bool) {
     ensure_started_with(cur_idx, true, with_audio, true);
 }
 
+/// Resumes demo playback (or starts it unmuted if not running yet) without
+/// overriding an explicit mute choice when already running.
+pub fn resume_or_start() {
+    let cur_idx = {
+        let guard = state_slot().lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .map(|s| s.track_index.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    };
+    ensure_started_with(cur_idx, true, true, false);
+}
+
 pub fn select_track_by_id(id: &str) -> Option<DemoSnapshot> {
     let idx = DEMO_TRACKS.iter().position(|t| t.id == id)?;
     ensure_started_with(idx, true, true, false);

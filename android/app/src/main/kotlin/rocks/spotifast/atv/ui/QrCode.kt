@@ -3,7 +3,6 @@ package rocks.spotifast.atv.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -31,20 +30,22 @@ fun QrCodeView(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(16.dp))
-            .background(Color.White)
-            .padding(14.dp),
+            .background(Color.White),
     ) {
         Canvas(modifier = Modifier.matchParentSize()) {
             val dim = matrix.size
             if (dim <= 0) return@Canvas
-            val cell = this.size.minDimension / dim.toFloat()
+            val quiet = 4
+            val totalModules = dim + quiet * 2
+            val cell = this.size.minDimension / totalModules.toFloat()
+            val origin = quiet * cell
             for (y in 0 until dim) {
                 val row = matrix[y]
                 for (x in 0 until dim) {
                     if (row[x]) {
                         drawRect(
                             color = Color.Black,
-                            topLeft = Offset(x * cell, y * cell),
+                            topLeft = Offset(origin + x * cell, origin + y * cell),
                             size = Size(cell + 0.5f, cell + 0.5f),
                         )
                     }
@@ -289,15 +290,22 @@ internal object QrEncoder {
             if (!isFunc[i][6]) setMod(6, i, i % 2 == 0)
         }
 
-        // Alignment patterns
+        // Alignment patterns (skip only the 3 corners occupied by finder patterns)
         val centers = spec.alignment
-        for (cy in centers) {
-            for (cx in centers) {
-                if (isFunc[cy][cx]) continue
-                for (dy in -2..2) {
-                    for (dx in -2..2) {
-                        val dist = maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy))
-                        setMod(cx + dx, cy + dy, dist != 1)
+        if (centers.isNotEmpty()) {
+            val first = centers.first()
+            val last = centers.last()
+            for (cy in centers) {
+                for (cx in centers) {
+                    val inFinder = (cx == first && cy == first) ||
+                        (cx == first && cy == last) ||
+                        (cx == last && cy == first)
+                    if (inFinder) continue
+                    for (dy in -2..2) {
+                        for (dx in -2..2) {
+                            val dist = maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy))
+                            setMod(cx + dx, cy + dy, dist != 1)
+                        }
                     }
                 }
             }

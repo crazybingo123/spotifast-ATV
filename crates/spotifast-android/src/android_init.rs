@@ -431,6 +431,14 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStartCompanio
                 return Ok::<jobject, jni::errors::Error>(to_jstring(env, &err.to_string()));
             };
 
+            if let Some(prev) = companion_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                prev.stop();
+            }
+
             let result = start_companion(
                 ip,
                 dir.join("themes"),
@@ -532,6 +540,8 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeDispatchComma
                 "search" => ActorCommand::Search(arg_val),
                 "select_device" => ActorCommand::SelectDevice(arg_val),
                 "submit_redirect" => ActorCommand::SubmitRedirect { url: arg_val },
+                "sign_out" => ActorCommand::SignOut,
+                "refresh_data" => ActorCommand::RefreshData,
                 "demo_mode" => ActorCommand::SetDemoMode(arg_val == "true"),
                 "set_palette" => ActorCommand::SetPalette(arg_val),
                 "refresh_themes" => ActorCommand::RefreshThemes,
