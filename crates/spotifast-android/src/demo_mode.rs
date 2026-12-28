@@ -106,7 +106,12 @@ pub fn current_snapshot() -> DemoSnapshot {
     }
 }
 
-fn ensure_started_with(initial_index: usize, playing_now: bool, with_audio: bool, override_mute: bool) {
+fn ensure_started_with(
+    initial_index: usize,
+    playing_now: bool,
+    with_audio: bool,
+    override_mute: bool,
+) {
     let mut guard = state_slot().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(state) = guard.as_ref() {
         state

@@ -492,7 +492,8 @@ fn drain_backend_events(backend: &spotifast::backend::Backend, snapshot: &Arc<Mu
                 }
                 AuthStatus::SignedOut => {
                     st.signed_in = false;
-                    st.auth_status = "Signed out — select Sign in to connect your Spotify account".into();
+                    st.auth_status =
+                        "Signed out — select Sign in to connect your Spotify account".into();
                 }
                 AuthStatus::Failed(err) => {
                     st.auth_status = format!("Sign-in failed: {err}");
