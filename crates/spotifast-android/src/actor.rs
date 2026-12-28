@@ -300,7 +300,7 @@ fn eq_preset(name: &str) -> TvEqState {
 
 fn sync_shared_eq(shared_eq: &spotifast::eq::SharedEq, eq: &TvEqState) {
     let mut guard = shared_eq.lock().unwrap_or_else(|p| p.into_inner());
-    guard.enabled = eq.enabled;
+    guard.on = eq.enabled;
     guard.preamp_db = eq.preamp_db;
     guard.bands_db = eq.bands_db;
 }
