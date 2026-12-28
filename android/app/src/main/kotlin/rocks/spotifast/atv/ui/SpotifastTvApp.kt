@@ -25,9 +25,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -43,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -52,6 +55,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -76,8 +80,14 @@ enum class TvRoute(val label: String) {
     DEVICES("Devices"),
     FRIENDS("Friends"),
     SETTINGS("Settings"),
+    SIGN_IN("Sign in"),
     MILKDROP("MilkDrop"),
 }
+
+private data class CompanionSession(
+    val url: String,
+    val pairingCode: String,
+)
 
 private val EQ_FREQS = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
 
@@ -91,9 +101,10 @@ fun SpotifastTvApp(
     var route by remember { mutableStateOf(TvRoute.HOME) }
     var presets by remember { mutableStateOf<List<String>>(emptyList()) }
     var presetIndex by remember { mutableStateOf(0) }
-    var companionInfo by remember { mutableStateOf<String?>(null) }
+    var companionSession by remember { mutableStateOf<CompanionSession?>(null) }
+    var companionError by remember { mutableStateOf<String?>(null) }
     var packStatus by remember { mutableStateOf<String?>(null) }
-    var demoAudioEnabled by remember { mutableStateOf(false) }
+    var demoAudioEnabled by remember { mutableStateOf(true) }
     var lastInteractionMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
     val presetsDir = remember(filesDir) { File(filesDir, "milkdrop").apply { mkdirs() } }
@@ -115,6 +126,51 @@ fun SpotifastTvApp(
                 NativeBridge.nativeDispatchCommand(cmd, arg)
             }
             refreshSnapshotAsync()
+        }
+    }
+
+    fun startCompanionSession() {
+        companionError = null
+        val ip = onFindLanIp()
+        if (ip == null) {
+            companionSession = null
+            companionError = "No active Wi-Fi or Ethernet connection found. Connect your TV to the same network as your phone."
+            return
+        }
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.nativeStartCompanion(ip, filesDir.absolutePath)
+            }
+            val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
+            if (obj?.optBoolean("ok") == true) {
+                val info = obj.optJSONObject("info")
+                val url = info?.optString("url").orEmpty()
+                val code = info?.optString("pairing_code").orEmpty()
+                if (url.isNotBlank()) {
+                    companionSession = CompanionSession(url = url, pairingCode = code)
+                    companionError = null
+                } else {
+                    companionError = "Companion server did not return a pairing URL."
+                }
+            } else {
+                companionSession = null
+                companionError = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+            }
+        }
+    }
+
+    fun stopCompanionSession() {
+        scope.launch(Dispatchers.IO) {
+            NativeBridge.nativeStopCompanion()
+        }
+        companionSession = null
+        companionError = null
+    }
+
+    fun openSignIn() {
+        route = TvRoute.SIGN_IN
+        if (companionSession == null) {
+            startCompanionSession()
         }
     }
 
@@ -176,6 +232,13 @@ fun SpotifastTvApp(
         }
     }
 
+    // Return to Home automatically once Spotify sign-in succeeds.
+    LaunchedEffect(snapshot.signedIn) {
+        if (snapshot.signedIn && route == TvRoute.SIGN_IN) {
+            route = TvRoute.HOME
+        }
+    }
+
     // Optional idle auto-enter into full-screen MilkDrop (OFF by default).
     LaunchedEffect(tvSettings.milkdropIdleAutoEnter, tvSettings.milkdropIdleSeconds, route, snapshot.isPlaying) {
         if (tvSettings.milkdropIdleAutoEnter && snapshot.isPlaying && route != TvRoute.MILKDROP) {
@@ -191,7 +254,10 @@ fun SpotifastTvApp(
     }
 
     BackHandler(enabled = route != TvRoute.HOME && route != TvRoute.MILKDROP) {
-        route = TvRoute.HOME
+        route = when (route) {
+            TvRoute.LYRICS, TvRoute.EQUALIZER, TvRoute.DEVICES, TvRoute.FRIENDS -> TvRoute.NOW_PLAYING
+            else -> TvRoute.HOME
+        }
     }
 
     val activity = context as? Activity
@@ -244,70 +310,50 @@ fun SpotifastTvApp(
         return
     }
 
+    val ambientBg = Brush.verticalGradient(
+        colors = listOf(
+            palette.accent.copy(alpha = 0.14f),
+            palette.bg,
+            Color(0xFF0A0A0C),
+        ),
+    )
+
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.bg)
+            .background(ambientBg)
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {
                     lastInteractionMs = SystemClock.elapsedRealtime()
                 }
                 false
-            }
-            .padding(horizontal = 36.dp, vertical = 24.dp),
+            },
     ) {
-        Column(
+        // Minimal Spotify-TV-style slim left icon rail (5 core destinations).
+        MinimalNavRail(
+            currentRoute = route,
+            isPlaying = snapshot.isPlaying,
+            palette = palette,
+            onSelect = { route = it },
+        )
+
+        // Main content canvas with generous TV overscan padding.
+        Box(
             modifier = Modifier
-                .width(196.dp)
+                .weight(1f)
                 .fillMaxHeight()
-                .background(palette.surface, RoundedCornerShape(16.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(start = 32.dp, end = 44.dp, top = 28.dp, bottom = 24.dp),
         ) {
-            Text(
-                text = "Spotifast TV",
-                color = palette.accent,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            TvRoute.entries.forEach { dest ->
-                TvNavItem(
-                    label = dest.label,
-                    selected = route == dest,
-                    accent = palette.accent,
-                    textColor = palette.text,
-                    mutedColor = palette.muted,
-                    onClick = { route = dest },
-                )
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            snapshot.currentTrack?.let { track ->
-                Text(
-                    text = track.title,
-                    color = palette.text,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = if (snapshot.isPlaying) "Playing • ${snapshot.activeDevice}" else "Paused",
-                    color = palette.muted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.width(24.dp))
-
-        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
             when (route) {
-                TvRoute.HOME -> HomeScreen(snapshot) { uri ->
-                    send("play_uri", uri)
-                    route = TvRoute.NOW_PLAYING
-                }
+                TvRoute.HOME -> HomeScreen(
+                    snapshot = snapshot,
+                    onPlayUri = { uri ->
+                        send("play_uri", uri)
+                        route = TvRoute.NOW_PLAYING
+                    },
+                    onOpenSignIn = ::openSignIn,
+                    onOpenNowPlaying = { route = TvRoute.NOW_PLAYING },
+                )
                 TvRoute.SEARCH -> SearchScreen(
                     snapshot = snapshot,
                     onQueryChange = { q -> send("search", q) },
@@ -316,10 +362,14 @@ fun SpotifastTvApp(
                         route = TvRoute.NOW_PLAYING
                     },
                 )
-                TvRoute.LIBRARY -> LibraryScreen(snapshot) { uri ->
-                    send("play_uri", uri)
-                    route = TvRoute.NOW_PLAYING
-                }
+                TvRoute.LIBRARY -> LibraryScreen(
+                    snapshot = snapshot,
+                    onPlayUri = { uri ->
+                        send("play_uri", uri)
+                        route = TvRoute.NOW_PLAYING
+                    },
+                    onOpenSignIn = ::openSignIn,
+                )
                 TvRoute.NOW_PLAYING -> NowPlayingScreen(
                     snapshot = snapshot,
                     onPlayPause = { send("play_pause") },
@@ -330,6 +380,8 @@ fun SpotifastTvApp(
                     onOpenMilkDrop = { route = TvRoute.MILKDROP },
                     onOpenLyrics = { route = TvRoute.LYRICS },
                     onOpenDevices = { route = TvRoute.DEVICES },
+                    onOpenEqualizer = { route = TvRoute.EQUALIZER },
+                    onOpenFriends = { route = TvRoute.FRIENDS },
                 )
                 TvRoute.LYRICS -> LyricsScreen(snapshot)
                 TvRoute.EQUALIZER -> EqualizerScreen(
@@ -343,8 +395,28 @@ fun SpotifastTvApp(
                         send("eq_band", "$band:$next")
                     },
                 )
-                TvRoute.DEVICES -> DevicesScreen(snapshot) { id -> send("select_device", id) }
-                TvRoute.FRIENDS -> FriendsScreen(snapshot)
+                TvRoute.DEVICES -> DevicesScreen(
+                    snapshot = snapshot,
+                    onSelect = { id ->
+                        if (!snapshot.signedIn && id != "local-tv") {
+                            openSignIn()
+                        } else {
+                            send("select_device", id)
+                        }
+                    },
+                    onOpenSignIn = ::openSignIn,
+                )
+                TvRoute.FRIENDS -> FriendsScreen(
+                    snapshot = snapshot,
+                    onOpenSignIn = ::openSignIn,
+                )
+                TvRoute.SIGN_IN -> SignInScreen(
+                    snapshot = snapshot,
+                    session = companionSession,
+                    errorMessage = companionError,
+                    onRestart = ::startCompanionSession,
+                    onBack = { route = TvRoute.HOME },
+                )
                 TvRoute.SETTINGS -> SettingsScreen(
                     snapshot = snapshot,
                     tvSettings = tvSettings,
@@ -352,7 +424,7 @@ fun SpotifastTvApp(
                     presetCount = presets.size,
                     packStatus = packStatus,
                     demoAudioEnabled = demoAudioEnabled,
-                    companionInfo = companionInfo,
+                    companionActive = companionSession != null,
                     onSelectPalette = { name -> send("set_palette", name) },
                     onUpdateTvSettings = ::updateTvSettings,
                     onToggleDemoAudio = {
@@ -378,32 +450,8 @@ fun SpotifastTvApp(
                             refreshPresets()
                         }
                     },
-                    onStartCompanion = {
-                        val ip = onFindLanIp()
-                        if (ip == null) {
-                            companionInfo = "No active LAN IPv4 address found. Connect Ethernet or Wi-Fi."
-                        } else {
-                            scope.launch {
-                                val msg = withContext(Dispatchers.IO) {
-                                    val raw = NativeBridge.nativeStartCompanion(ip, filesDir.absolutePath)
-                                    val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
-                                    if (obj?.optBoolean("ok") == true) {
-                                        val info = obj.optJSONObject("info")
-                                        "URL: ${info?.optString("url")}\nPairing code: ${info?.optString("pairing_code")}\n(Open on your phone on the same Wi-Fi)"
-                                    } else {
-                                        "Companion error: ${obj?.optString("error") ?: raw}"
-                                    }
-                                }
-                                companionInfo = msg
-                            }
-                        }
-                    },
-                    onStopCompanion = {
-                        scope.launch(Dispatchers.IO) {
-                            NativeBridge.nativeStopCompanion()
-                        }
-                        companionInfo = null
-                    },
+                    onOpenSignIn = ::openSignIn,
+                    onStopCompanion = ::stopCompanionSession,
                     onRefreshPresets = { refreshPresets() },
                 )
                 TvRoute.MILKDROP -> Unit
@@ -413,30 +461,117 @@ fun SpotifastTvApp(
 }
 
 @Composable
-private fun TvNavItem(
-    label: String,
+private fun MinimalNavRail(
+    currentRoute: TvRoute,
+    isPlaying: Boolean,
+    palette: TvThemePalette,
+    onSelect: (TvRoute) -> Unit,
+) {
+    val activeNowPlayingGroup = currentRoute in setOf(
+        TvRoute.NOW_PLAYING,
+        TvRoute.LYRICS,
+        TvRoute.EQUALIZER,
+        TvRoute.DEVICES,
+        TvRoute.FRIENDS,
+    )
+
+    Column(
+        modifier = Modifier
+            .width(78.dp)
+            .fillMaxHeight()
+            .background(Color(0xFF070709))
+            .padding(vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Subtle Spotify-green brand dot at top of rail
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(palette.accent),
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+
+        RailIconButton(
+            icon = TvIcon.SEARCH,
+            selected = currentRoute == TvRoute.SEARCH,
+            accent = palette.accent,
+            textColor = palette.text,
+            mutedColor = palette.muted,
+            onClick = { onSelect(TvRoute.SEARCH) },
+        )
+        RailIconButton(
+            icon = TvIcon.HOME,
+            selected = currentRoute == TvRoute.HOME,
+            accent = palette.accent,
+            textColor = palette.text,
+            mutedColor = palette.muted,
+            onClick = { onSelect(TvRoute.HOME) },
+        )
+        RailIconButton(
+            icon = TvIcon.LIBRARY,
+            selected = currentRoute == TvRoute.LIBRARY,
+            accent = palette.accent,
+            textColor = palette.text,
+            mutedColor = palette.muted,
+            onClick = { onSelect(TvRoute.LIBRARY) },
+        )
+        RailIconButton(
+            icon = TvIcon.NOW_PLAYING,
+            selected = activeNowPlayingGroup,
+            accent = palette.accent,
+            textColor = if (isPlaying) palette.accent else palette.text,
+            mutedColor = if (isPlaying) palette.accent.copy(alpha = 0.85f) else palette.muted,
+            showDot = isPlaying,
+            onClick = { onSelect(TvRoute.NOW_PLAYING) },
+        )
+
+        Spacer(modifier = Modifier.weight(1f))
+
+        RailIconButton(
+            icon = TvIcon.SETTINGS,
+            selected = currentRoute == TvRoute.SETTINGS || currentRoute == TvRoute.SIGN_IN,
+            accent = palette.accent,
+            textColor = palette.text,
+            mutedColor = palette.muted,
+            onClick = { onSelect(TvRoute.SETTINGS) },
+        )
+    }
+}
+
+@Composable
+private fun RailIconButton(
+    icon: TvIcon,
     selected: Boolean,
     accent: Color,
     textColor: Color,
     mutedColor: Color,
+    showDot: Boolean = false,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val bg = when {
-        focused -> accent.copy(alpha = 0.25f)
-        selected -> Color.White.copy(alpha = 0.10f)
-        else -> Color.Transparent
+    val tint = when {
+        focused -> Color.White
+        selected -> textColor
+        else -> mutedColor
     }
     Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .scale(if (focused) 1.03f else 1f)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
+            .size(52.dp)
+            .scale(if (focused) 1.10f else 1f)
+            .clip(CircleShape)
+            .background(
+                when {
+                    focused -> Color.White.copy(alpha = 0.16f)
+                    selected -> Color.White.copy(alpha = 0.08f)
+                    else -> Color.Transparent
+                },
+            )
             .border(
                 width = if (focused) 2.dp else 0.dp,
-                color = if (focused) accent else Color.Transparent,
-                shape = RoundedCornerShape(10.dp),
+                color = if (focused) Color.White else Color.Transparent,
+                shape = CircleShape,
             )
             .onFocusChanged { focused = it.isFocused }
             .focusable()
@@ -444,20 +579,65 @@ private fun TvNavItem(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick,
-            )
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            ),
+        contentAlignment = Alignment.Center,
     ) {
+        TvGlyph(icon = icon, tint = tint, size = 24.dp)
+        if (showDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 6.dp)
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(accent),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CoverArtTile(
+    color: Color,
+    title: String,
+    size: Dp,
+    cornerRadius: Dp = 8.dp,
+    modifier: Modifier = Modifier,
+) {
+    val brush = Brush.linearGradient(
+        colors = listOf(
+            color,
+            Color(
+                red = (color.red * 0.42f).coerceIn(0f, 1f),
+                green = (color.green * 0.42f).coerceIn(0f, 1f),
+                blue = (color.blue * 0.55f).coerceIn(0f, 1f),
+                alpha = 1f,
+            ),
+        ),
+    )
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(brush),
+        contentAlignment = Alignment.BottomStart,
+    ) {
+        val initials = title.split(" ")
+            .filter(String::isNotBlank)
+            .take(2)
+            .joinToString("") { it.first().uppercase() }
         Text(
-            text = label,
-            color = if (selected || focused) textColor else mutedColor,
-            fontSize = 14.sp,
-            fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Normal,
+            text = initials,
+            color = Color.White.copy(alpha = 0.22f),
+            fontSize = (size.value * 0.28f).sp,
+            fontWeight = FontWeight.Black,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
         )
     }
 }
 
 @Composable
-private fun TvCardTile(
+private fun SpotifySquareCard(
     card: TvCard,
     palette: TvThemePalette,
     onClick: () -> Unit,
@@ -465,30 +645,86 @@ private fun TvCardTile(
     var focused by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
-            .width(190.dp)
+            .width(164.dp)
             .scale(if (focused) 1.05f else 1f)
-            .clip(RoundedCornerShape(14.dp))
-            .background(palette.surface)
-            .border(
-                width = if (focused) 3.dp else 0.dp,
-                color = if (focused) palette.accent else Color.Transparent,
-                shape = RoundedCornerShape(14.dp),
-            )
             .onFocusChanged { focused = it.isFocused }
             .focusable()
-            .clickable(onClick = onClick)
-            .padding(12.dp),
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(110.dp)
+                .size(164.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(card.artColor),
-        )
+                .border(
+                    width = if (focused) 3.dp else 0.dp,
+                    color = if (focused) Color.White else Color.Transparent,
+                    shape = RoundedCornerShape(10.dp),
+                ),
+        ) {
+            CoverArtTile(color = card.artColor, title = card.title, size = 164.dp, cornerRadius = 10.dp)
+        }
         Spacer(modifier = Modifier.height(10.dp))
-        Text(card.title, color = palette.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(card.subtitle, color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            text = card.title,
+            color = if (focused) Color.White else palette.text,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = card.subtitle,
+            color = palette.muted,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun SpotifyQuickTile(
+    card: TvCard,
+    palette: TvThemePalette,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .width(248.dp)
+            .height(64.dp)
+            .scale(if (focused) 1.04f else 1f)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (focused) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.07f))
+            .border(
+                width = if (focused) 2.dp else 0.dp,
+                color = if (focused) Color.White else Color.Transparent,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CoverArtTile(color = card.artColor, title = card.title, size = 64.dp, cornerRadius = 8.dp)
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = card.title,
+            color = palette.text,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(end = 12.dp),
+        )
     }
 }
 
@@ -504,42 +740,206 @@ private fun TvButton(
         modifier = Modifier
             .scale(if (focused) 1.05f else 1f)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (primary) palette.accent else palette.surface)
+            .background(
+                when {
+                    primary -> palette.accent
+                    focused -> Color.White.copy(alpha = 0.18f)
+                    else -> Color.White.copy(alpha = 0.08f)
+                },
+            )
             .border(
-                width = if (focused) 3.dp else 1.dp,
-                color = if (focused) Color.White else palette.muted.copy(alpha = 0.25f),
+                width = if (focused) 2.dp else 0.dp,
+                color = if (focused) Color.White else Color.Transparent,
                 shape = RoundedCornerShape(999.dp),
             )
             .onFocusChanged { focused = it.isFocused }
             .focusable()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 9.dp),
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 20.dp, vertical = 10.dp),
     ) {
-        Text(label, color = if (primary) Color.Black else palette.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = label,
+            color = if (primary) Color.Black else palette.text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
 @Composable
-private fun HomeScreen(snapshot: TvSnapshot, onPlayUri: (String) -> Unit) {
-    val palette = snapshot.theme
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(22.dp)) {
-        item {
-            Text(
-                text = if (snapshot.signedIn) "Good evening" else "Spotifast TV (Demo Mode)",
-                color = palette.text,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold,
-            )
+private fun TvIconButton(
+    icon: TvIcon,
+    label: String? = null,
+    active: Boolean = false,
+    primary: Boolean = false,
+    palette: TvThemePalette,
+    size: Dp = 46.dp,
+    iconSize: Dp = 22.dp,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val bg = when {
+        primary -> Color.White
+        focused -> Color.White.copy(alpha = 0.18f)
+        active -> palette.accent.copy(alpha = 0.18f)
+        else -> Color.Transparent
+    }
+    val tint = when {
+        primary -> Color.Black
+        active -> palette.accent
+        focused -> Color.White
+        else -> palette.text.copy(alpha = 0.85f)
+    }
+
+    if (label == null) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .scale(if (focused) 1.10f else 1f)
+                .clip(CircleShape)
+                .background(bg)
+                .border(
+                    width = if (focused) 2.5.dp else 0.dp,
+                    color = if (focused) if (primary) palette.accent else Color.White else Color.Transparent,
+                    shape = CircleShape,
+                )
+                .onFocusChanged { focused = it.isFocused }
+                .focusable()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            TvGlyph(icon = icon, tint = tint, size = iconSize)
         }
-        items(snapshot.homeShelves) { shelf ->
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(shelf.title, color = palette.text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+    } else {
+        Row(
+            modifier = Modifier
+                .scale(if (focused) 1.05f else 1f)
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (focused) Color.White.copy(alpha = 0.18f) else if (active) palette.accent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f))
+                .border(
+                    width = if (focused) 2.dp else 0.dp,
+                    color = if (focused) Color.White else Color.Transparent,
+                    shape = RoundedCornerShape(999.dp),
+                )
+                .onFocusChanged { focused = it.isFocused }
+                .focusable()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick,
+                )
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TvGlyph(icon = icon, tint = tint, size = 18.dp)
+            Text(text = label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(
+    snapshot: TvSnapshot,
+    onPlayUri: (String) -> Unit,
+    onOpenSignIn: () -> Unit,
+    onOpenNowPlaying: () -> Unit,
+) {
+    val palette = snapshot.theme
+    val quickItems = snapshot.homeShelves.firstOrNull()?.items.orEmpty().take(4)
+
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(26.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = if (snapshot.signedIn) "Home" else "Good evening",
+                        color = palette.text,
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (!snapshot.signedIn) {
+                        Text(
+                            text = "Demo Mode • Sign in to stream your Spotify library",
+                            color = palette.muted,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (snapshot.isPlaying && snapshot.currentTrack != null) {
+                        TvIconButton(
+                            icon = TvIcon.NOW_PLAYING,
+                            label = snapshot.currentTrack.title,
+                            active = true,
+                            palette = palette,
+                            onClick = onOpenNowPlaying,
+                        )
+                    }
+                    if (!snapshot.signedIn) {
+                        TvButton(
+                            label = "Sign in to Spotify",
+                            palette = palette,
+                            primary = true,
+                            onClick = onOpenSignIn,
+                        )
+                    } else {
+                        TvIconButton(
+                            icon = TvIcon.USER,
+                            label = "Account",
+                            palette = palette,
+                            onClick = onOpenSignIn,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (quickItems.isNotEmpty()) {
+            item {
                 LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                ) {
+                    items(quickItems) { card ->
+                        SpotifyQuickTile(card = card, palette = palette) { onPlayUri(card.uri) }
+                    }
+                }
+            }
+        }
+
+        items(snapshot.homeShelves) { shelf ->
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text(
+                    text = shelf.title,
+                    color = palette.text,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                 ) {
                     items(shelf.items) { card ->
-                        TvCardTile(card = card, palette = palette) { onPlayUri(card.uri) }
+                        SpotifySquareCard(card = card, palette = palette) { onPlayUri(card.uri) }
                     }
                 }
             }
@@ -557,34 +957,62 @@ private fun SearchScreen(
     var query by remember { mutableStateOf(snapshot.searchQuery) }
     val results = if (query.isBlank()) snapshot.libraryItems else snapshot.searchResults
 
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text("Search", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Text("Search", color = palette.text, fontSize = 30.sp, fontWeight = FontWeight.Bold)
         OutlinedTextField(
             value = query,
             onValueChange = {
                 query = it
                 onQueryChange(it)
             },
-            label = { Text("Tracks, artists, playlists") },
+            placeholder = { Text("What do you want to listen to?", color = palette.muted) },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(0.7f),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = palette.text,
+                unfocusedTextColor = palette.text,
+                focusedBorderColor = Color.White,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                focusedContainerColor = Color.White.copy(alpha = 0.08f),
+                unfocusedContainerColor = Color.White.copy(alpha = 0.06f),
+            ),
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier.fillMaxWidth(0.65f),
         )
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+        ) {
             items(results) { card ->
-                TvCardTile(card = card, palette = palette) { onPlayUri(card.uri) }
+                SpotifySquareCard(card = card, palette = palette) { onPlayUri(card.uri) }
             }
         }
     }
 }
 
 @Composable
-private fun LibraryScreen(snapshot: TvSnapshot, onPlayUri: (String) -> Unit) {
+private fun LibraryScreen(
+    snapshot: TvSnapshot,
+    onPlayUri: (String) -> Unit,
+    onOpenSignIn: () -> Unit,
+) {
     val palette = snapshot.theme
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text("Your Library", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Your Library", color = palette.text, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+            if (!snapshot.signedIn) {
+                TvButton("Sign in", palette, primary = true, onClick = onOpenSignIn)
+            }
+        }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+        ) {
             items(snapshot.libraryItems) { card ->
-                TvCardTile(card = card, palette = palette) { onPlayUri(card.uri) }
+                SpotifySquareCard(card = card, palette = palette) { onPlayUri(card.uri) }
             }
         }
     }
@@ -601,79 +1029,368 @@ private fun NowPlayingScreen(
     onOpenMilkDrop: () -> Unit,
     onOpenLyrics: () -> Unit,
     onOpenDevices: () -> Unit,
+    onOpenEqualizer: () -> Unit,
+    onOpenFriends: () -> Unit,
 ) {
     val palette = snapshot.theme
     val track = snapshot.currentTrack
+    var showQueue by remember { mutableStateOf(false) }
+
     val progress = if (track != null && track.durationMs > 0) {
         (snapshot.anchorPositionMs.toFloat() / track.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Box(
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Subtle ambient spectrum backdrop behind the minimal player
+        VisualizerBackdrop(
+            accent = palette.accent.copy(alpha = 0.45f),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(palette.surface),
+                .height(140.dp)
+                .align(Alignment.BottomCenter),
+        )
+
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            VisualizerBackdrop(accent = palette.accent, modifier = Modifier.fillMaxSize())
+            // Top subtle device indicator
             Row(
-                modifier = Modifier.fillMaxSize().padding(20.dp),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(120.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(palette.accent.copy(alpha = 0.45f)),
+                Text(
+                    text = if (snapshot.demoMode) "DEMO MODE" else "NOW PLAYING",
+                    color = palette.muted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.5.sp,
                 )
+                TvIconButton(
+                    icon = TvIcon.DEVICES,
+                    label = snapshot.activeDevice,
+                    active = snapshot.signedIn,
+                    palette = palette,
+                    onClick = onOpenDevices,
+                )
+            }
+
+            // Center hero: large square cover art + clean typography (or side-by-side Queue when toggled)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(vertical = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(36.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CoverArtTile(
+                    color = palette.accent,
+                    title = track?.title ?: "Spotifast",
+                    size = if (showQueue) 210.dp else 256.dp,
+                    cornerRadius = 12.dp,
+                )
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = track?.title ?: "Nothing playing",
+                        color = Color.White,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = track?.artist ?: "Select a track from Home",
+                        color = palette.muted,
+                        fontSize = 18.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!track?.album.isNullOrBlank()) {
+                        Text(
+                            text = track?.album.orEmpty(),
+                            color = palette.muted.copy(alpha = 0.7f),
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (showQueue) {
+                    Column(
+                        modifier = Modifier
+                            .width(300.dp)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xCC121216))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Up Next", color = palette.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(snapshot.queue) { q ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.White.copy(alpha = 0.05f))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(q.title, color = palette.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(q.artist, color = palette.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Text(formatTimeMs(q.durationMs), color = palette.muted, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Spotify-style progress bar + clean icon transport controls
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(track?.title ?: "Nothing playing", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                    Text("${track?.artist ?: ""} • ${track?.album ?: ""}", color = palette.muted, fontSize = 15.sp)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TvButton("Full-Screen MilkDrop", palette, primary = true, onClick = onOpenMilkDrop)
-                        TvButton("Lyrics", palette, onClick = onOpenLyrics)
-                        TvButton(snapshot.activeDevice, palette, onClick = onOpenDevices)
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.18f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(formatTimeMs(snapshot.anchorPositionMs), color = palette.muted, fontSize = 12.sp)
+                        Text(formatTimeMs(track?.durationMs ?: 0L), color = palette.muted, fontSize = 12.sp)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // Left utility cluster: MilkDrop + Lyrics
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvIconButton(
+                            icon = TvIcon.MILKDROP,
+                            label = "Visuals",
+                            palette = palette,
+                            onClick = onOpenMilkDrop,
+                        )
+                        TvIconButton(
+                            icon = TvIcon.LYRICS,
+                            palette = palette,
+                            onClick = onOpenLyrics,
+                        )
+                    }
+
+                    // Center transport controls
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TvIconButton(
+                            icon = TvIcon.SHUFFLE,
+                            active = snapshot.shuffle,
+                            palette = palette,
+                            onClick = onShuffle,
+                        )
+                        TvIconButton(
+                            icon = TvIcon.PREV,
+                            palette = palette,
+                            onClick = onPrev,
+                        )
+                        TvIconButton(
+                            icon = if (snapshot.isPlaying) TvIcon.PAUSE else TvIcon.PLAY,
+                            primary = true,
+                            palette = palette,
+                            size = 56.dp,
+                            iconSize = 26.dp,
+                            onClick = onPlayPause,
+                        )
+                        TvIconButton(
+                            icon = TvIcon.NEXT,
+                            palette = palette,
+                            onClick = onNext,
+                        )
+                        TvIconButton(
+                            icon = TvIcon.REPEAT,
+                            active = snapshot.repeatMode != "off",
+                            palette = palette,
+                            onClick = onRepeat,
+                        )
+                    }
+
+                    // Right utility cluster: Queue + Equalizer + Friends
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvIconButton(
+                            icon = TvIcon.QUEUE,
+                            active = showQueue,
+                            palette = palette,
+                            onClick = { showQueue = !showQueue },
+                        )
+                        TvIconButton(
+                            icon = TvIcon.EQUALIZER,
+                            active = snapshot.eq.enabled && snapshot.eq.preset != "Flat",
+                            palette = palette,
+                            onClick = onOpenEqualizer,
+                        )
+                        TvIconButton(
+                            icon = TvIcon.FRIENDS,
+                            palette = palette,
+                            onClick = onOpenFriends,
+                        )
                     }
                 }
             }
         }
+    }
+}
 
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            LinearProgressIndicator(
-                progress = { progress },
-                color = palette.accent,
-                trackColor = palette.surface,
-                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+@Composable
+private fun SignInScreen(
+    snapshot: TvSnapshot,
+    session: CompanionSession?,
+    errorMessage: String?,
+    onRestart: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val palette = snapshot.theme
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (snapshot.signedIn) "Spotify Account" else "Sign in to Spotify",
+                color = palette.text,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.Bold,
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(formatTimeMs(snapshot.anchorPositionMs), color = palette.muted, fontSize = 12.sp)
-                Text(formatTimeMs(track?.durationMs ?: 0L), color = palette.muted, fontSize = 12.sp)
+            TvButton("Back", palette, onClick = onBack)
+        }
+
+        if (snapshot.signedIn) {
+            Column(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(snapshot.authStatus, color = palette.accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Your TV is connected to Spotify. You can also use the Phone Companion anytime to upload custom themes or MilkDrop presets.",
+                    color = palette.muted,
+                    fontSize = 14.sp,
+                )
             }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TvButton(if (snapshot.shuffle) "Shuffle: On" else "Shuffle", palette, onClick = onShuffle)
-            TvButton("Prev", palette, onClick = onPrev)
-            TvButton(if (snapshot.isPlaying) "Pause" else "Play", palette, primary = true, onClick = onPlayPause)
-            TvButton("Next", palette, onClick = onNext)
-            TvButton("Repeat: ${snapshot.repeatMode}", palette, onClick = onRepeat)
-        }
-
-        Text("Up Next (Queue)", color = palette.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(snapshot.queue) { q ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(40.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Left: Scannable QR Code card (exact Spotify TV sign-in pattern)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("${q.title} — ${q.artist}", color = palette.text, fontSize = 14.sp)
-                    Text(formatTimeMs(q.durationMs), color = palette.muted, fontSize = 13.sp)
+                    if (session != null) {
+                        QrCodeView(content = session.url, size = 240.dp)
+                        Text(
+                            text = "Pairing code: ${session.pairingCode}",
+                            color = palette.text,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 2.sp,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(240.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White.copy(alpha = 0.06f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = errorMessage ?: "Starting pairing server...",
+                                color = palette.muted,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Right: Clear 3-step instructions + live status
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        text = "Scan with your phone",
+                        color = Color.White,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "1. Make sure your phone is on the same Wi-Fi network as this TV.",
+                        color = palette.text,
+                        fontSize = 15.sp,
+                    )
+                    Text(
+                        text = "2. Point your phone's camera at the QR code to open the Spotifast sign-in page.",
+                        color = palette.text,
+                        fontSize = 15.sp,
+                    )
+                    Text(
+                        text = "3. Complete Spotify authorization on your phone — this TV signs in automatically.",
+                        color = palette.text,
+                        fontSize = 15.sp,
+                    )
+
+                    session?.let { s ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Text("Or open this URL in your phone's browser:", color = palette.muted, fontSize = 12.sp)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(s.url, color = palette.accent, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    Text(
+                        text = "Status: ${snapshot.authStatus}",
+                        color = palette.muted,
+                        fontSize = 13.sp,
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TvButton("Refresh QR Code", palette, primary = session == null, onClick = onRestart)
+                    }
                 }
             }
         }
@@ -684,15 +1401,18 @@ private fun NowPlayingScreen(
 private fun LyricsScreen(snapshot: TvSnapshot) {
     val palette = snapshot.theme
     val activeIdx = snapshot.lyrics.indexOfLast { it.timeMs <= snapshot.anchorPositionMs }.coerceAtLeast(0)
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+        contentPadding = PaddingValues(vertical = 12.dp),
+    ) {
         item { Text("Lyrics", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold) }
         items(snapshot.lyrics.size) { i ->
             val line = snapshot.lyrics[i]
             val active = i == activeIdx
             Text(
                 text = line.text,
-                color = if (active) palette.accent else palette.muted,
-                fontSize = if (active) 26.sp else 20.sp,
+                color = if (active) Color.White else palette.muted.copy(alpha = 0.55f),
+                fontSize = if (active) 30.sp else 22.sp,
                 fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
             )
         }
@@ -709,8 +1429,8 @@ private fun EqualizerScreen(
 ) {
     val palette = snapshot.theme
     val eq = snapshot.eq
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("10-Band Equalizer", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Text("Equalizer", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TvButton(if (eq.enabled) "EQ: On" else "EQ: Off", palette, primary = eq.enabled, onClick = onToggle)
             TvButton("Reset", palette, onClick = onReset)
@@ -742,34 +1462,57 @@ private fun EqualizerScreen(
 }
 
 @Composable
-private fun DevicesScreen(snapshot: TvSnapshot, onSelect: (String) -> Unit) {
+private fun DevicesScreen(
+    snapshot: TvSnapshot,
+    onSelect: (String) -> Unit,
+    onOpenSignIn: () -> Unit,
+) {
     val palette = snapshot.theme
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("Spotify Connect Devices", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Text("Connect to a device", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
         snapshot.devices.forEach { d ->
+            val needsSignIn = !snapshot.signedIn && d.id != "local-tv"
             TvButton(
-                label = "${d.name} (${d.kind})${if (d.active) " • Active" else ""}",
+                label = if (needsSignIn) {
+                    "Spotify Connect — Sign in now"
+                } else {
+                    "${d.name} (${d.kind})${if (d.active) " • Active" else ""}"
+                },
                 palette = palette,
-                primary = d.active,
-                onClick = { onSelect(d.id) },
+                primary = d.active || needsSignIn,
+                onClick = { if (needsSignIn) onOpenSignIn() else onSelect(d.id) },
+            )
+        }
+        if (!snapshot.signedIn) {
+            Text(
+                text = "Sign in with your phone to play from Spotify Connect and control playback on this TV.",
+                color = palette.muted,
+                fontSize = 14.sp,
             )
         }
     }
 }
 
 @Composable
-private fun FriendsScreen(snapshot: TvSnapshot) {
+private fun FriendsScreen(
+    snapshot: TvSnapshot,
+    onOpenSignIn: () -> Unit,
+) {
     val palette = snapshot.theme
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("Listening Activity", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        if (snapshot.friends.isEmpty()) {
-            Text("Sign in via LAN Companion to view friend activity.", color = palette.muted, fontSize = 15.sp)
+        if (!snapshot.signedIn) {
+            Text("Sign in to Spotify to view friend listening activity.", color = palette.muted, fontSize = 15.sp)
+            TvButton("Sign in to Spotify", palette, primary = true, onClick = onOpenSignIn)
+        } else if (snapshot.friends.isEmpty()) {
+            Text("No recent friend activity.", color = palette.muted, fontSize = 15.sp)
         } else {
             snapshot.friends.forEach { f ->
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
                         .padding(16.dp),
                 ) {
                     Text(f.name, color = palette.accent, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -789,25 +1532,44 @@ private fun SettingsScreen(
     presetCount: Int,
     packStatus: String?,
     demoAudioEnabled: Boolean,
-    companionInfo: String?,
+    companionActive: Boolean,
     onSelectPalette: (String) -> Unit,
     onUpdateTvSettings: (TvSettingsState) -> Unit,
     onToggleDemoAudio: () -> Unit,
     onDownloadPresets: () -> Unit,
-    onStartCompanion: () -> Unit,
+    onOpenSignIn: () -> Unit,
     onStopCompanion: () -> Unit,
     onRefreshPresets: () -> Unit,
 ) {
     val palette = snapshot.theme
     val idleChoices = listOf(15, 20, 30, 60, 120)
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
         item {
-            Text("Settings", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Text("Settings", color = palette.text, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+            Spacer(modifier = Modifier.height(4.dp))
             Text(snapshot.authStatus, color = palette.muted, fontSize = 13.sp)
         }
         item {
-            Text("Theme (Default Album-Tinted + Uploaded)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(6.dp))
+            Text("Spotify Account", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton(
+                    label = if (snapshot.signedIn) "Account & Phone Companion" else "Sign in to Spotify (QR Code)",
+                    palette = palette,
+                    primary = !snapshot.signedIn,
+                    onClick = onOpenSignIn,
+                )
+                if (companionActive) {
+                    TvButton("Stop Pairing Server", palette, onClick = onStopCompanion)
+                }
+            }
+        }
+        item {
+            Text("Theme", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(8.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(snapshot.availableThemes) { name ->
                     TvButton(name, palette, primary = palette.name == name) { onSelectPalette(name) }
@@ -815,11 +1577,17 @@ private fun SettingsScreen(
             }
         }
         item {
-            Text("MilkDrop & Display ($presetCount presets)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(6.dp))
+            Text("MilkDrop & Audio ($presetCount presets)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvButton(
-                    label = "Idle Auto-Enter: ${if (tvSettings.milkdropIdleAutoEnter) "On" else "Off"}",
+                    label = "Demo Audio: ${if (demoAudioEnabled) "On" else "Muted"}",
+                    palette = palette,
+                    primary = demoAudioEnabled,
+                    onClick = onToggleDemoAudio,
+                )
+                TvButton(
+                    label = "Idle Visuals: ${if (tvSettings.milkdropIdleAutoEnter) "On" else "Off"}",
                     palette = palette,
                     primary = tvSettings.milkdropIdleAutoEnter,
                 ) {
@@ -849,34 +1617,18 @@ private fun SettingsScreen(
                 TvButton("Sync +10ms", palette) {
                     onUpdateTvSettings(tvSettings.copy(visualizerAudioOffsetMs = (tvSettings.visualizerAudioOffsetMs + 10).coerceIn(-300, 300)))
                 }
-                TvButton("Refresh Presets", palette, onClick = onRefreshPresets)
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TvButton("Download Preset Pack", palette, primary = presetCount == 0, onClick = onDownloadPresets)
-                TvButton(
-                    label = "Auto-Skip Slow: ${if (tvSettings.milkdropAutoSkipSlowPresets) "On" else "Off"}",
-                    palette = palette,
-                    primary = tvSettings.milkdropAutoSkipSlowPresets,
-                ) {
-                    onUpdateTvSettings(tvSettings.copy(milkdropAutoSkipSlowPresets = !tvSettings.milkdropAutoSkipSlowPresets))
-                }
-                TvButton(
-                    label = "Demo Audio: ${if (demoAudioEnabled) "On" else "Muted"}",
-                    palette = palette,
-                    primary = demoAudioEnabled,
-                    onClick = onToggleDemoAudio,
-                )
+                TvButton("Download Presets", palette, primary = presetCount == 0, onClick = onDownloadPresets)
+                TvButton("Refresh", palette, onClick = onRefreshPresets)
             }
             packStatus?.let { msg ->
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(msg, color = palette.accent, fontSize = 12.sp)
             }
         }
         item {
             Text("Local Files Storage", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Text(tvSettings.localFilesPath ?: "None selected", color = palette.muted, fontSize = 12.sp)
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(volumes) { vol ->
                     TvButton(
@@ -887,25 +1639,6 @@ private fun SettingsScreen(
                         onUpdateTvSettings(tvSettings.copy(localFilesPath = vol.path))
                     }
                 }
-            }
-        }
-        item {
-            Text("LAN Phone Companion (Port 8990)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TvButton("Start Companion", palette, primary = true, onClick = onStartCompanion)
-                if (companionInfo != null) {
-                    TvButton("Stop Companion", palette, onClick = onStopCompanion)
-                }
-            }
-            companionInfo?.let { info ->
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = info,
-                    color = palette.accent,
-                    fontSize = 14.sp,
-                    modifier = Modifier.background(palette.surface, RoundedCornerShape(10.dp)).padding(14.dp),
-                )
             }
         }
     }

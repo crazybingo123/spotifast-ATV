@@ -17,7 +17,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         NativeBridge.nativeStartActor(filesDir.absolutePath, cacheDir.absolutePath)
-        NativeBridge.nativeStartDemo(withAudio = false)
         PlaybackService.start(this)
 
         setContent {

@@ -96,7 +96,7 @@ pub fn current_snapshot() -> DemoSnapshot {
             s.playing.load(Ordering::Relaxed),
             s.muted.load(Ordering::Relaxed),
         ),
-        None => (0, false, true),
+        None => (0, false, false),
     };
     DemoSnapshot {
         index: idx,
@@ -106,18 +106,28 @@ pub fn current_snapshot() -> DemoSnapshot {
     }
 }
 
-pub fn start(with_audio: bool) {
+fn ensure_started_with(
+    initial_index: usize,
+    playing_now: bool,
+    with_audio: bool,
+    override_mute: bool,
+) {
     let mut guard = state_slot().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(state) = guard.as_ref() {
-        state.playing.store(true, Ordering::Relaxed);
-        state.muted.store(!with_audio, Ordering::Relaxed);
+        state
+            .track_index
+            .store(initial_index % DEMO_TRACKS.len(), Ordering::Relaxed);
+        state.playing.store(playing_now, Ordering::Relaxed);
+        if override_mute {
+            state.muted.store(!with_audio, Ordering::Relaxed);
+        }
         return;
     }
 
     let running = Arc::new(AtomicBool::new(true));
-    let playing = Arc::new(AtomicBool::new(true));
+    let playing = Arc::new(AtomicBool::new(playing_now));
     let muted = Arc::new(AtomicBool::new(!with_audio));
-    let track_index = Arc::new(AtomicUsize::new(0));
+    let track_index = Arc::new(AtomicUsize::new(initial_index % DEMO_TRACKS.len()));
 
     let r = Arc::clone(&running);
     let p = Arc::clone(&playing);
@@ -136,6 +146,23 @@ pub fn start(with_audio: bool) {
         track_index,
         thread: Some(handle),
     });
+}
+
+pub fn start(with_audio: bool) {
+    let cur_idx = {
+        let guard = state_slot().lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .map(|s| s.track_index.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    };
+    ensure_started_with(cur_idx, true, with_audio, true);
+}
+
+pub fn select_track_by_id(id: &str) -> Option<DemoSnapshot> {
+    let idx = DEMO_TRACKS.iter().position(|t| t.id == id)?;
+    ensure_started_with(idx, true, true, false);
+    Some(current_snapshot())
 }
 
 pub fn stop() {
@@ -159,7 +186,7 @@ pub fn toggle_play() -> bool {
         !was
     } else {
         drop(guard);
-        start(false);
+        start(true);
         true
     }
 }
@@ -294,7 +321,7 @@ impl fastframe_audio::Render for DemoAudioOut {
         if ch == 2 {
             self.voice.fill_stereo(out, track, true, self.sample_rate);
             for s in out.iter_mut() {
-                *s *= 0.35;
+                *s *= 0.55;
             }
         } else {
             let frames = out.len() / ch;
@@ -302,7 +329,7 @@ impl fastframe_audio::Render for DemoAudioOut {
             for i in 0..frames {
                 self.voice
                     .fill_stereo(&mut tmp, track, true, self.sample_rate);
-                let mono = (tmp[0] + tmp[1]) * 0.175;
+                let mono = (tmp[0] + tmp[1]) * 0.275;
                 for c in 0..ch {
                     out[i * ch + c] = mono;
                 }
@@ -319,7 +346,7 @@ fn run_synth(
 ) {
     // Try opening AAudio output for audible demo playback when unmuted.
     // Visual-only mode still works seamlessly even if audio device open fails.
-    let _audio_out = fastframe_audio::Output::open(
+    let _audio_out = match fastframe_audio::Output::open(
         fastframe_audio::OutputOptions::default(),
         DemoAudioOut {
             voice: SynthVoice::new(),
@@ -329,8 +356,13 @@ fn run_synth(
             sample_rate: DEMO_SAMPLE_RATE,
             channels: 2,
         },
-    )
-    .ok();
+    ) {
+        Ok(out) => Some(out),
+        Err(err) => {
+            log::warn!("Demo AAudio output open failed: {err}");
+            None
+        }
+    };
 
     let tap = active_tap();
     let mut voice = SynthVoice::new();
@@ -374,5 +406,15 @@ mod tests {
         let mut buf = [1.0f32; 128];
         voice.fill_stereo(&mut buf, &DEMO_TRACKS[0], false, DEMO_SAMPLE_RATE);
         assert!(buf.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn demo_select_track_switches_id_and_stays_audible() {
+        stop();
+        let snap = select_track_by_id("demo-3").expect("demo-3 should exist");
+        assert_eq!(snap.track.id, "demo-3");
+        assert!(snap.playing);
+        assert!(!snap.muted, "demo tracks should be audible by default");
+        stop();
     }
 }

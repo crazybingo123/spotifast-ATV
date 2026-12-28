@@ -341,7 +341,7 @@ fn initial_snapshot(themes_dir: &Path) -> TvSnapshot {
         anchor_position_ms: 0,
         anchor_monotonic_ms: monotonic_ms(),
         active_device: "Spotifast TV".into(),
-        auth_status: "Demo Mode active — start LAN Companion in Settings to sign in".into(),
+        auth_status: "Demo Mode — sign in to connect your Spotify account".into(),
         current_track: Some(TvTrack {
             id: ds.track.id.into(),
             title: ds.track.title.into(),
@@ -479,6 +479,7 @@ fn drain_backend_events(backend: &spotifast::backend::Backend, snapshot: &Arc<Mu
         match event {
             Event::Auth(status) => match status {
                 AuthStatus::Connected { username } => {
+                    crate::demo_mode::stop();
                     st.signed_in = true;
                     st.demo_mode = false;
                     st.auth_status = format!("Signed in as {username}");
@@ -492,7 +493,7 @@ fn drain_backend_events(backend: &spotifast::backend::Backend, snapshot: &Arc<Mu
                 AuthStatus::SignedOut => {
                     st.signed_in = false;
                     st.auth_status =
-                        "Signed out — start LAN Companion in Settings to sign in".into();
+                        "Signed out — select Sign in to connect your Spotify account".into();
                 }
                 AuthStatus::Failed(err) => {
                     st.auth_status = format!("Sign-in failed: {err}");
@@ -714,9 +715,9 @@ fn run_actor(
                     }
                     ActorCommand::PlayUri(uri) => {
                         if let Some(id) = uri.strip_prefix("spotifast:demo:")
-                            && let Some(t) = DEMO_TRACKS.iter().find(|x| x.id == id)
+                            && let Some(ds) = crate::demo_mode::select_track_by_id(id)
                         {
-                            crate::demo_mode::start(false);
+                            let t = &ds.track;
                             track_base_ms = 0;
                             track_start = Instant::now();
                             st.demo_mode = true;
@@ -790,7 +791,7 @@ fn run_actor(
                     ActorCommand::SetDemoMode(enabled) => {
                         st.demo_mode = enabled;
                         if enabled {
-                            crate::demo_mode::start(false);
+                            crate::demo_mode::start(true);
                         }
                     }
                     ActorCommand::SetPalette(name) => {
