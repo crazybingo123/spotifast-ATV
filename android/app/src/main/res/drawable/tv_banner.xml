@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Dark Spotifast background -->
+    <path
+        android:fillColor="#121214"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle accent bar -->
+    <path
+        android:fillColor="#1DB954"
+        android:pathData="M0,170h320v10h-320z" />
+    <!-- Stylized soundwave / MilkDrop glyph -->
+    <path
+        android:fillColor="#1DB954"
+        android:pathData="M108,82m-32,0a32,32 0,1 1,64 0a32,32 0,1 1,-64 0" />
+    <path
+        android:fillColor="#121214"
+        android:pathData="M96,74l0,16l6,0l0,-16zM105,66l0,32l6,0l0,-32zM114,72l0,20l6,0l0,-20z" />
+    <!-- TV play triangle accent -->
+    <path
+        android:fillColor="#F5F5F7"
+        android:pathData="M162,64l46,18l-46,18z" />
+    <path
+        android:fillColor="#A0A0AC"
+        android:pathData="M162,110h62v8h-62z" />
+</vector>

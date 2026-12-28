@@ -314,10 +314,7 @@ pub fn parse_redirect_url(raw_url: &str, expected_state: &str) -> Result<String>
     } else {
         bail!("redirect URL must start with http:// or /login");
     };
-    let path_and_query = path_and_query
-        .split('#')
-        .next()
-        .unwrap_or(&path_and_query);
+    let path_and_query = path_and_query.split('#').next().unwrap_or(&path_and_query);
     let request_line = format!("GET {path_and_query} HTTP/1.1\r\n");
     parse_request_line(&request_line, expected_state)
 }
@@ -812,7 +809,13 @@ mod tests {
 
         assert!(parse_redirect_url("http://127.0.0.1:8989/login?code=a&state=bad", "ok").is_err());
         assert!(parse_redirect_url("http://127.0.0.1:8989/wrong?code=a&state=ok", "ok").is_err());
-        assert!(parse_redirect_url("http://127.0.0.1:8989/login?error=access_denied&state=ok", "ok").is_err());
+        assert!(
+            parse_redirect_url(
+                "http://127.0.0.1:8989/login?error=access_denied&state=ok",
+                "ok"
+            )
+            .is_err()
+        );
         assert!(parse_redirect_url("not-a-url", "ok").is_err());
         assert!(parse_redirect_url("", "ok").is_err());
     }

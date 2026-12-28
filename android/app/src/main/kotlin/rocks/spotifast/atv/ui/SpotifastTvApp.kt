@@ -1,7 +1,9 @@
 package rocks.spotifast.atv.ui
 
 import android.app.Activity
+import android.os.SystemClock
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,8 +33,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,7 +55,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import rocks.spotifast.atv.NativeBridge
@@ -79,45 +86,112 @@ fun SpotifastTvApp(
     filesDir: File,
     onFindLanIp: () -> String?,
 ) {
-    var snapshot by remember { mutableStateOf(parseTvSnapshot(NativeBridge.nativeGetSnapshotJson())) }
-    var tvSettings by remember {
-        mutableStateOf(parseTvSettings(NativeBridge.nativeLoadTvSettings(filesDir.absolutePath)))
-    }
+    var snapshot by remember { mutableStateOf(TvSnapshot()) }
+    var tvSettings by remember { mutableStateOf(TvSettingsState()) }
     var route by remember { mutableStateOf(TvRoute.HOME) }
     var presets by remember { mutableStateOf<List<String>>(emptyList()) }
     var presetIndex by remember { mutableStateOf(0) }
     var companionInfo by remember { mutableStateOf<String?>(null) }
+    var packStatus by remember { mutableStateOf<String?>(null) }
+    var demoAudioEnabled by remember { mutableStateOf(false) }
+    var lastInteractionMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
     val presetsDir = remember(filesDir) { File(filesDir, "milkdrop").apply { mkdirs() } }
     val context = LocalContext.current
     val volumes = remember(context) { listStorageVolumes(context) }
+    val scope = rememberCoroutineScope()
 
-    fun refreshSnapshot() {
-        snapshot = parseTvSnapshot(NativeBridge.nativeGetSnapshotJson())
+    suspend fun refreshSnapshotAsync() {
+        val parsed = withContext(Dispatchers.IO) {
+            parseTvSnapshot(NativeBridge.nativeGetSnapshotJson())
+        }
+        snapshot = parsed
     }
 
     fun send(cmd: String, arg: String = "") {
-        NativeBridge.nativeDispatchCommand(cmd, arg)
-        refreshSnapshot()
+        lastInteractionMs = SystemClock.elapsedRealtime()
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                NativeBridge.nativeDispatchCommand(cmd, arg)
+            }
+            refreshSnapshotAsync()
+        }
     }
 
     fun updateTvSettings(next: TvSettingsState) {
+        val prevOffset = tvSettings.visualizerAudioOffsetMs
         tvSettings = next
-        NativeBridge.nativeSaveTvSettings(filesDir.absolutePath, next.toJsonString())
+        scope.launch(Dispatchers.IO) {
+            NativeBridge.nativeSaveTvSettings(filesDir.absolutePath, next.toJsonString())
+            if (prevOffset != next.visualizerAudioOffsetMs) {
+                NativeBridge.nativeDispatchCommand(
+                    "set_audio_offset_ms",
+                    next.visualizerAudioOffsetMs.toString(),
+                )
+            }
+        }
     }
 
     fun refreshPresets() {
-        val raw = NativeBridge.nativeListPresets(presetsDir.absolutePath)
-        val arr = try { JSONArray(raw) } catch (_: Throwable) { JSONArray() }
-        presets = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val raw = NativeBridge.nativeListPresets(presetsDir.absolutePath)
+                val arr = try { JSONArray(raw) } catch (_: Throwable) { JSONArray() }
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+            }
+            presets = loaded
+        }
+    }
+
+    fun stepPreset(delta: Int) {
+        if (presets.isEmpty()) return
+        val slowSet = tvSettings.milkdropSlowPresets.toSet()
+        var idx = presetIndex
+        repeat(presets.size) {
+            idx = (idx + delta + presets.size) % presets.size
+            val candidate = presets[idx]
+            if (!tvSettings.milkdropAutoSkipSlowPresets || File(candidate).name !in slowSet) {
+                presetIndex = idx
+                return
+            }
+        }
+        presetIndex = (presetIndex + delta + presets.size) % presets.size
     }
 
     LaunchedEffect(Unit) {
+        val initialSettings = withContext(Dispatchers.IO) {
+            parseTvSettings(NativeBridge.nativeLoadTvSettings(filesDir.absolutePath))
+        }
+        tvSettings = initialSettings
+        withContext(Dispatchers.IO) {
+            NativeBridge.nativeDispatchCommand(
+                "set_audio_offset_ms",
+                initialSettings.visualizerAudioOffsetMs.toString(),
+            )
+        }
         refreshPresets()
         while (true) {
-            refreshSnapshot()
+            refreshSnapshotAsync()
             delay(500)
         }
+    }
+
+    // Optional idle auto-enter into full-screen MilkDrop (OFF by default).
+    LaunchedEffect(tvSettings.milkdropIdleAutoEnter, tvSettings.milkdropIdleSeconds, route, snapshot.isPlaying) {
+        if (tvSettings.milkdropIdleAutoEnter && snapshot.isPlaying && route != TvRoute.MILKDROP) {
+            while (true) {
+                val idleMs = SystemClock.elapsedRealtime() - lastInteractionMs
+                if (idleMs >= tvSettings.milkdropIdleSeconds * 1000L) {
+                    route = TvRoute.MILKDROP
+                    break
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    BackHandler(enabled = route != TvRoute.HOME && route != TvRoute.MILKDROP) {
+        route = TvRoute.HOME
     }
 
     val activity = context as? Activity
@@ -127,14 +201,18 @@ fun SpotifastTvApp(
         } else {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        onDispose { }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     val palette = snapshot.theme
 
     if (route == TvRoute.MILKDROP) {
+        val displayMetrics = context.resources.displayMetrics
         val (rw, rh) = when (tvSettings.milkdropRenderScale) {
             "p720" -> 1280 to 720
+            "native" -> displayMetrics.widthPixels.coerceAtLeast(1280) to displayMetrics.heightPixels.coerceAtLeast(720)
             else -> 1920 to 1080
         }
         MilkDropFullScreen(
@@ -144,15 +222,24 @@ fun SpotifastTvApp(
             renderWidth = rw,
             renderHeight = rh,
             targetFps = tvSettings.milkdropFpsCap,
-            onStepPreset = { delta ->
-                if (presets.isNotEmpty()) {
-                    presetIndex = (presetIndex + delta + presets.size) % presets.size
+            audioOffsetMs = tvSettings.visualizerAudioOffsetMs,
+            autoSkipSlowPresets = tvSettings.milkdropAutoSkipSlowPresets,
+            onStepPreset = ::stepPreset,
+            onMarkSlowPreset = { path ->
+                val name = File(path).name
+                if (name !in tvSettings.milkdropSlowPresets) {
+                    updateTvSettings(
+                        tvSettings.copy(milkdropSlowPresets = tvSettings.milkdropSlowPresets + name),
+                    )
                 }
             },
             onPlayPause = { send("play_pause") },
             onNextTrack = { send("next") },
             onPrevTrack = { send("previous") },
-            onExit = { route = TvRoute.NOW_PLAYING },
+            onExit = {
+                lastInteractionMs = SystemClock.elapsedRealtime()
+                route = TvRoute.NOW_PLAYING
+            },
         )
         return
     }
@@ -161,6 +248,12 @@ fun SpotifastTvApp(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.bg)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown) {
+                    lastInteractionMs = SystemClock.elapsedRealtime()
+                }
+                false
+            }
             .padding(horizontal = 36.dp, vertical = 24.dp),
     ) {
         Column(
@@ -257,22 +350,58 @@ fun SpotifastTvApp(
                     tvSettings = tvSettings,
                     volumes = volumes,
                     presetCount = presets.size,
+                    packStatus = packStatus,
+                    demoAudioEnabled = demoAudioEnabled,
                     companionInfo = companionInfo,
                     onSelectPalette = { name -> send("set_palette", name) },
                     onUpdateTvSettings = ::updateTvSettings,
+                    onToggleDemoAudio = {
+                        val next = !demoAudioEnabled
+                        demoAudioEnabled = next
+                        scope.launch(Dispatchers.IO) {
+                            NativeBridge.nativeSetDemoMuted(!next)
+                        }
+                    },
+                    onDownloadPresets = {
+                        packStatus = "Downloading preset pack..."
+                        scope.launch {
+                            val msg = withContext(Dispatchers.IO) {
+                                val raw = NativeBridge.nativeDownloadPresetPack(0, presetsDir.absolutePath)
+                                val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
+                                if (obj?.optBoolean("ok") == true) {
+                                    "Installed ${obj.optInt("count")} preset(s)"
+                                } else {
+                                    "Download failed: ${obj?.optString("error") ?: raw}"
+                                }
+                            }
+                            packStatus = msg
+                            refreshPresets()
+                        }
+                    },
                     onStartCompanion = {
-                        val ip = onFindLanIp() ?: "127.0.0.1"
-                        val raw = NativeBridge.nativeStartCompanion(ip, filesDir.absolutePath)
-                        val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
-                        companionInfo = if (obj?.optBoolean("ok") == true) {
-                            val info = obj.optJSONObject("info")
-                            "URL: ${info?.optString("url")}\nCode: ${info?.optString("pairing_code")}"
+                        val ip = onFindLanIp()
+                        if (ip == null) {
+                            companionInfo = "No active LAN IPv4 address found. Connect Ethernet or Wi-Fi."
                         } else {
-                            "Companion error: ${obj?.optString("error") ?: raw}"
+                            scope.launch {
+                                val msg = withContext(Dispatchers.IO) {
+                                    val raw = NativeBridge.nativeStartCompanion(ip, filesDir.absolutePath)
+                                    val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
+                                    if (obj?.optBoolean("ok") == true) {
+                                        val info = obj.optJSONObject("info")
+                                        "URL: ${info?.optString("url")}\nPairing code: ${info?.optString("pairing_code")}\n(Open on your phone on the same Wi-Fi)"
+                                    } else {
+                                        "Companion error: ${obj?.optString("error") ?: raw}"
+                                    }
+                                }
+                                companionInfo = msg
+                            }
                         }
                     },
                     onStopCompanion = {
-                        NativeBridge.nativeStopCompanion()
+                        scope.launch(Dispatchers.IO) {
+                            NativeBridge.nativeStopCompanion()
+                        }
                         companionInfo = null
                     },
                     onRefreshPresets = { refreshPresets() },
@@ -658,9 +787,13 @@ private fun SettingsScreen(
     tvSettings: TvSettingsState,
     volumes: List<LocalVolume>,
     presetCount: Int,
+    packStatus: String?,
+    demoAudioEnabled: Boolean,
     companionInfo: String?,
     onSelectPalette: (String) -> Unit,
     onUpdateTvSettings: (TvSettingsState) -> Unit,
+    onToggleDemoAudio: () -> Unit,
+    onDownloadPresets: () -> Unit,
     onStartCompanion: () -> Unit,
     onStopCompanion: () -> Unit,
     onRefreshPresets: () -> Unit,
@@ -673,10 +806,10 @@ private fun SettingsScreen(
             Text(snapshot.authStatus, color = palette.muted, fontSize = 13.sp)
         }
         item {
-            Text("Theme Palette", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text("Theme (Default Album-Tinted + Uploaded)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(modifier = Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                listOf("Spotify Dark", "Midnight", "Ember", "Violet").forEach { name ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(snapshot.availableThemes) { name ->
                     TvButton(name, palette, primary = palette.name == name) { onSelectPalette(name) }
                 }
             }
@@ -697,7 +830,11 @@ private fun SettingsScreen(
                     onUpdateTvSettings(tvSettings.copy(milkdropIdleSeconds = idleChoices[(idx + 1) % idleChoices.size]))
                 }
                 TvButton("Scale: ${tvSettings.milkdropRenderScale.uppercase()}", palette) {
-                    val next = if (tvSettings.milkdropRenderScale == "p1080") "p720" else "p1080"
+                    val next = when (tvSettings.milkdropRenderScale) {
+                        "p720" -> "p1080"
+                        "p1080" -> "native"
+                        else -> "p720"
+                    }
                     onUpdateTvSettings(tvSettings.copy(milkdropRenderScale = next))
                 }
             }
@@ -713,6 +850,27 @@ private fun SettingsScreen(
                     onUpdateTvSettings(tvSettings.copy(visualizerAudioOffsetMs = (tvSettings.visualizerAudioOffsetMs + 10).coerceIn(-300, 300)))
                 }
                 TvButton("Refresh Presets", palette, onClick = onRefreshPresets)
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton("Download Preset Pack", palette, primary = presetCount == 0, onClick = onDownloadPresets)
+                TvButton(
+                    label = "Auto-Skip Slow: ${if (tvSettings.milkdropAutoSkipSlowPresets) "On" else "Off"}",
+                    palette = palette,
+                    primary = tvSettings.milkdropAutoSkipSlowPresets,
+                ) {
+                    onUpdateTvSettings(tvSettings.copy(milkdropAutoSkipSlowPresets = !tvSettings.milkdropAutoSkipSlowPresets))
+                }
+                TvButton(
+                    label = "Demo Audio: ${if (demoAudioEnabled) "On" else "Muted"}",
+                    palette = palette,
+                    primary = demoAudioEnabled,
+                    onClick = onToggleDemoAudio,
+                )
+            }
+            packStatus?.let { msg ->
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(msg, color = palette.accent, fontSize = 12.sp)
             }
         }
         item {
@@ -761,7 +919,10 @@ private fun MilkDropFullScreen(
     renderWidth: Int,
     renderHeight: Int,
     targetFps: Int,
+    audioOffsetMs: Int,
+    autoSkipSlowPresets: Boolean,
     onStepPreset: (Int) -> Unit,
+    onMarkSlowPreset: (String) -> Unit,
     onPlayPause: () -> Unit,
     onNextTrack: () -> Unit,
     onPrevTrack: () -> Unit,
@@ -791,6 +952,9 @@ private fun MilkDropFullScreen(
             surfaceRef?.setPreset(path, smooth = true)
             pillText = File(path).nameWithoutExtension
         }
+    }
+    LaunchedEffect(audioOffsetMs) {
+        surfaceRef?.setAudioOffsetMs(audioOffsetMs)
     }
 
     Box(
@@ -838,12 +1002,16 @@ private fun MilkDropFullScreen(
                     renderHeight = renderHeight,
                     targetFps = targetFps,
                     onWatchdog = { flags, _ ->
-                        if ((flags and (MilkDropNative.FLAG_PRESET_FAILED or MilkDropNative.FLAG_PRESET_SLOW)) != 0) {
+                        val failed = (flags and MilkDropNative.FLAG_PRESET_FAILED) != 0
+                        val slow = (flags and MilkDropNative.FLAG_PRESET_SLOW) != 0
+                        if (failed || (slow && autoSkipSlowPresets)) {
+                            presets.getOrNull(presetIndex)?.let(onMarkSlowPreset)
                             onStepPreset(1)
                         }
                     },
                 ).also { view ->
                     surfaceRef = view
+                    view.setAudioOffsetMs(audioOffsetMs)
                     presets.getOrNull(presetIndex)?.let { view.setPreset(it, smooth = false) }
                 }
             },

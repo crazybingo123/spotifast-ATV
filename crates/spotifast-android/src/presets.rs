@@ -63,12 +63,17 @@ pub fn download_pack(pack_index: usize, folder: &Path) -> Result<usize, String> 
 
         let mut file = std::fs::File::create(&tmp_path).map_err(|e| format!("temp file: {e}"))?;
         let mut total = 0u64;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download chunk: {e}"))? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("download chunk: {e}"))?
+        {
             total = total.saturating_add(chunk.len() as u64);
             if total > MAX_PACK_BYTES {
                 return Err(format!("{}: archive exceeds 64 MiB limit", pack.name));
             }
-            file.write_all(&chunk).map_err(|e| format!("write temp file: {e}"))?;
+            file.write_all(&chunk)
+                .map_err(|e| format!("write temp file: {e}"))?;
         }
         file.flush().map_err(|e| format!("flush temp file: {e}"))?;
         drop(file);

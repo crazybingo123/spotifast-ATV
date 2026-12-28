@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 
 use egui::Color32;
 
+#[cfg(target_os = "android")]
+use crate::android_stubs::{
+    autostart as fastframe_autostart, now_playing as fastframe_now_playing,
+    scroll as fastframe_scroll, shell as fastframe_shell, tray as fastframe_tray,
+    update as fastframe_update,
+};
 use crate::api::PlayRequest;
 use crate::api::models::{
     Album, Artist, ArtistRef, BlendMember, Device, PlayableItem, PlaybackState, Playlist,
@@ -25,12 +31,6 @@ use crate::settings::{CachedRootlist, SessionState, Settings, ThemeChoice};
 use crate::single_instance::ControlCommand;
 use crate::theme::{self, Palette};
 use crate::util;
-#[cfg(target_os = "android")]
-use crate::android_stubs::{
-    autostart as fastframe_autostart, now_playing as fastframe_now_playing,
-    scroll as fastframe_scroll, shell as fastframe_shell, tray as fastframe_tray,
-    update as fastframe_update,
-};
 use fastframe_now_playing::{
     Command as MediaCommand, NowPlaying as MediaControls, Playback as MediaPlayback,
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
@@ -5791,14 +5791,6 @@ impl App {
     fn sync_skin(&mut self, _ctx: &egui::Context) {}
 
     #[cfg(not(target_os = "android"))]
-    #[cfg(target_os = "android")]
-    fn sync_skin(&mut self, _ctx: &egui::Context) {}
-
-    #[cfg(not(target_os = "android"))]
-    #[cfg(target_os = "android")]
-    fn sync_skin(&mut self, _ctx: &egui::Context) {}
-
-    #[cfg(not(target_os = "android"))]
     fn sync_skin(&mut self, ctx: &egui::Context) {
         if self.settings.winamp_window
             && !self.winamp.is_loading()
@@ -6171,7 +6163,6 @@ impl App {
 
     /// What a Windows Media Player skin sees of the player right now.
     #[cfg(not(target_os = "android"))]
-    #[cfg(not(target_os = "android"))]
     fn wmp_deck(&self) -> crate::skin::wmp::deck::Deck {
         use crate::skin::wmp::deck::{Deck, PlayState, Song};
         let now = self.now_playing();
@@ -6251,10 +6242,6 @@ impl App {
 
     /// Runs the worn Windows Media Player skin for this frame: starts it,
     /// or stops it if it came off, and does what it asks.
-    #[cfg(not(target_os = "android"))]
-    #[cfg(target_os = "android")]
-    fn run_wmp_skin(&mut self, _ctx: &egui::Context) {}
-
     #[cfg(not(target_os = "android"))]
     fn run_wmp_skin(&mut self, ctx: &egui::Context) {
         // A trip to full screen comes back to the skin as it was.
@@ -6341,7 +6328,6 @@ impl App {
     }
 
     /// Saves what the running skin stored with `theme.savePreference`.
-    #[cfg(not(target_os = "android"))]
     #[cfg(not(target_os = "android"))]
     fn save_skin_preferences(&mut self, runtime: &mut crate::skin::wmp::runtime::Runtime) {
         if !std::mem::take(&mut runtime.shared.prefs_changed) {
@@ -15203,8 +15189,7 @@ impl App {
             && !item.uri().starts_with("spotify:local:")
             && !matches!(item, PlayableItem::Track(track)
                 if track.is_local || track.is_playable == Some(false));
-        (playable || self.local_file(item.uri()).is_some())
-            && !self.is_subscriber_only(item.uri())
+        (playable || self.local_file(item.uri()).is_some()) && !self.is_subscriber_only(item.uri())
     }
 
     /// Whether `uri` is an episode only the podcast's paying subscribers

@@ -125,13 +125,14 @@ data class TvSnapshot(
     val friends: List<TvFriend> = emptyList(),
     val eq: TvEqState = TvEqState(),
     val theme: TvThemePalette = TvThemePalette(
-        name = "Spotify Dark",
+        name = "Default (Album-Tinted)",
         bg = Color(0xFF121214),
         surface = Color(0xFF1E1E24),
         accent = Color(0xFF1DB954),
         text = Color(0xFFF5F5F7),
         muted = Color(0xFFA0A0AC),
     ),
+    val availableThemes: List<String> = listOf("Default (Album-Tinted)"),
 )
 
 fun parseColorHex(hex: String, fallback: Color): Color = try {
@@ -241,6 +242,11 @@ fun parseTvSnapshot(raw: String): TvSnapshot = try {
         )
     } else TvEqState()
 
+    val themesArr = o.optJSONArray("available_themes")
+    val availableThemes = if (themesArr != null && themesArr.length() > 0) {
+        (0 until themesArr.length()).mapNotNull { themesArr.optString(it).takeIf(String::isNotBlank) }
+    } else listOf("Default (Album-Tinted)")
+
     TvSnapshot(
         signedIn = o.optBoolean("signed_in", false),
         demoMode = o.optBoolean("demo_mode", true),
@@ -263,6 +269,7 @@ fun parseTvSnapshot(raw: String): TvSnapshot = try {
         friends = friends,
         eq = eq,
         theme = theme,
+        availableThemes = availableThemes,
     )
 } catch (_: Throwable) {
     TvSnapshot()

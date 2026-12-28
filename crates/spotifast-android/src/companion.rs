@@ -71,7 +71,11 @@ pub struct CompanionHandle {
 
 impl CompanionHandle {
     pub fn set_auth_url(&self, url: String, playback: bool) {
-        let mut st = self.shared.auth_state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self
+            .shared
+            .auth_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if playback {
             st.playback_auth_url = Some(url);
             st.status_message = "Ready for Step 2: authorize playback in Spotify.".to_string();
@@ -93,20 +97,25 @@ impl Drop for CompanionHandle {
 }
 
 fn generate_token_and_code() -> (String, String) {
-    let mut bytes = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut bytes);
+    let mut token_bytes = [0u8; 16];
+    let mut code_bytes = [0u8; 6];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut token_bytes).is_ok()
+        && f.read_exact(&mut code_bytes).is_ok()
+    {
+        // Independent entropy for both token and pairing code.
     } else {
         // Fallback only for non-Unix test environments; Android always has /dev/urandom.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        bytes.copy_from_slice(&nanos.to_le_bytes());
+        token_bytes.copy_from_slice(&nanos.to_le_bytes());
+        code_bytes.copy_from_slice(&nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes()[..6]);
     }
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let code_chars: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let code: String = bytes[..6]
+    let code: String = code_bytes
         .iter()
         .map(|b| code_chars[(*b as usize) % code_chars.len()] as char)
         .collect();
@@ -140,7 +149,7 @@ pub fn start_companion(
         .map_err(|e| format!("nonblocking: {e}"))?;
 
     let (token, pairing_code) = generate_token_and_code();
-    let host_header = format!("{lan_ip}:{COMPANION_PORT}");
+    let host_header = addr.to_string();
     let expected_origin = format!("http://{host_header}");
     let url = format!("{expected_origin}/pair?t={token}");
     let expires_at = Instant::now() + SESSION_TTL;
@@ -175,6 +184,7 @@ pub fn start_companion(
                 let Ok(listener) = TcpListener::from_std(std_listener) else {
                     return;
                 };
+                let conn_limit = Arc::new(tokio::sync::Semaphore::new(8));
                 let deadline = tokio::time::sleep(SESSION_TTL);
                 tokio::pin!(deadline);
 
@@ -182,10 +192,13 @@ pub fn start_companion(
                     tokio::select! {
                         accepted = listener.accept() => {
                             if let Ok((stream, _peer)) = accepted {
-                                let s = Arc::clone(&server_shared);
-                                tokio::spawn(async move {
-                                    let _ = handle_conn(stream, s).await;
-                                });
+                                if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
+                                    let s = Arc::clone(&server_shared);
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let _ = handle_conn(stream, s).await;
+                                    });
+                                }
                             }
                         }
                         _ = cancel_rx.changed() => {
@@ -239,7 +252,7 @@ fn valid_host(headers: &[(String, String)], expected_host: &str) -> bool {
 fn valid_origin(headers: &[(String, String)], expected_origin: &str) -> bool {
     match header_value(headers, "origin") {
         Some(origin) => origin.eq_ignore_ascii_case(expected_origin),
-        None => true, // non-browser curl/same-origin requests may omit Origin
+        None => header_value(headers, "x-spotifast-companion") == Some("1"),
     }
 }
 
@@ -273,7 +286,14 @@ async fn write_json(stream: &mut TcpStream, status: &str, val: serde_json::Value
 
 async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std::io::Result<()> {
     if Instant::now() >= shared.expires_at {
-        return write_response(&mut stream, "410 Gone", "text/plain", "", b"Session expired").await;
+        return write_response(
+            &mut stream,
+            "410 Gone",
+            "text/plain",
+            "",
+            b"Session expired",
+        )
+        .await;
     }
 
     // Read headers (bounded to 16 KiB).
@@ -293,7 +313,14 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
             break pos;
         }
         if buf.len() > 16 * 1024 {
-            return write_response(&mut stream, "431 Request Header Fields Too Large", "text/plain", "", b"Headers too large").await;
+            return write_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                "",
+                b"Headers too large",
+            )
+            .await;
         }
     };
 
@@ -315,7 +342,14 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
     }
 
     if !valid_host(&headers, &shared.expected_host) {
-        return write_response(&mut stream, "403 Forbidden", "text/plain", "", b"Invalid Host").await;
+        return write_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            "",
+            b"Invalid Host",
+        )
+        .await;
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -328,34 +362,78 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
             .find_map(|p| p.strip_prefix("t="))
             .unwrap_or("");
         if !ct_eq(q_token, &shared.token) {
-            return write_response(&mut stream, "403 Forbidden", "text/plain", "", b"Invalid pairing token").await;
+            return write_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                "",
+                b"Invalid pairing token",
+            )
+            .await;
         }
         let cookie = format!(
             "Set-Cookie: {COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
             shared.token
         );
-        return write_response(&mut stream, "200 OK", "text/html; charset=utf-8", &cookie, COMPANION_HTML.as_bytes()).await;
+        return write_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            &cookie,
+            COMPANION_HTML.as_bytes(),
+        )
+        .await;
     }
 
     // All other routes require the pairing cookie.
     let authed = cookie_token(&headers).is_some_and(|t| ct_eq(&t, &shared.token));
     if !authed {
-        return write_response(&mut stream, "401 Unauthorized", "text/plain", "", b"Scan the TV QR code to pair").await;
+        return write_response(
+            &mut stream,
+            "401 Unauthorized",
+            "text/plain",
+            "",
+            b"Scan the TV QR code to pair",
+        )
+        .await;
     }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return write_response(&mut stream, "200 OK", "text/html; charset=utf-8", "", COMPANION_HTML.as_bytes()).await;
+        return write_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            COMPANION_HTML.as_bytes(),
+        )
+        .await;
     }
 
     if method == "GET" && path == "/api/state" {
-        let st = shared.auth_state.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        write_json(&mut stream, "200 OK", serde_json::to_value(st).unwrap_or_default()).await;
+        let st = shared
+            .auth_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        write_json(
+            &mut stream,
+            "200 OK",
+            serde_json::to_value(st).unwrap_or_default(),
+        )
+        .await;
         return Ok(());
     }
 
     if method == "POST" {
         if !valid_origin(&headers, &shared.expected_origin) {
-            return write_response(&mut stream, "403 Forbidden", "text/plain", "", b"Invalid Origin").await;
+            return write_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                "",
+                b"Invalid Origin",
+            )
+            .await;
         }
 
         let max_len = if path == "/api/upload/presets" {
@@ -367,10 +445,17 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if content_len > max_len {
-            return write_response(&mut stream, "413 Payload Too Large", "text/plain", "", b"Upload too large").await;
+            return write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "text/plain",
+                "",
+                b"Upload too large",
+            )
+            .await;
         }
 
-        let mut body = Vec::with_capacity(content_len);
+        let mut body = Vec::with_capacity(content_len.min(64 * 1024));
         body.extend_from_slice(&already_body[..already_body.len().min(content_len)]);
         while body.len() < content_len {
             let need = (content_len - body.len()).min(16 * 1024);
@@ -388,31 +473,84 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
         match path {
             "/api/auth/web" => {
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                    write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": "invalid json"})).await;
+                    write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": "invalid json"}),
+                    )
+                    .await;
                     return Ok(());
                 };
-                let client_id = v.get("client_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let client_id = v
+                    .get("client_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim();
                 match shared.callbacks.on_start_web_signin(client_id) {
                     Ok(url) => {
-                        shared.auth_state.lock().unwrap_or_else(|p| p.into_inner()).client_id = client_id.to_string();
-                        write_json(&mut stream, "200 OK", serde_json::json!({"ok": true, "url": url})).await;
+                        shared
+                            .auth_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .client_id = client_id.to_string();
+                        write_json(
+                            &mut stream,
+                            "200 OK",
+                            serde_json::json!({"ok": true, "url": url}),
+                        )
+                        .await;
                     }
-                    Err(err) => write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": err})).await,
+                    Err(err) => {
+                        write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            serde_json::json!({"ok": false, "error": err}),
+                        )
+                        .await
+                    }
                 }
             }
             "/api/auth/playback" => match shared.callbacks.on_start_playback_signin() {
-                Ok(url) => write_json(&mut stream, "200 OK", serde_json::json!({"ok": true, "url": url})).await,
-                Err(err) => write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": err})).await,
+                Ok(url) => {
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        serde_json::json!({"ok": true, "url": url}),
+                    )
+                    .await
+                }
+                Err(err) => {
+                    write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": err}),
+                    )
+                    .await
+                }
             },
             "/api/auth/redirect" => {
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                    write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": "invalid json"})).await;
+                    write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": "invalid json"}),
+                    )
+                    .await;
                     return Ok(());
                 };
                 let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim();
                 match shared.callbacks.on_submit_redirect(url) {
-                    Ok(()) => write_json(&mut stream, "200 OK", serde_json::json!({"ok": true})).await,
-                    Err(err) => write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": err})).await,
+                    Ok(()) => {
+                        write_json(&mut stream, "200 OK", serde_json::json!({"ok": true})).await
+                    }
+                    Err(err) => {
+                        write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            serde_json::json!({"ok": false, "error": err}),
+                        )
+                        .await
+                    }
                 }
             }
             "/api/upload/theme" => {
@@ -422,7 +560,12 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
                     .unwrap_or("custom-theme.json");
                 let safe_name = sanitize_filename(name, "json");
                 if serde_json::from_slice::<serde_json::Value>(&body).is_err() {
-                    write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": "theme must be valid JSON"})).await;
+                    write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": "theme must be valid JSON"}),
+                    )
+                    .await;
                     return Ok(());
                 }
                 let _ = std::fs::create_dir_all(&shared.themes_dir);
@@ -430,9 +573,21 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
                 match std::fs::write(&out_path, &body) {
                     Ok(()) => {
                         let _ = shared.callbacks.on_theme_uploaded(&safe_name);
-                        write_json(&mut stream, "200 OK", serde_json::json!({"ok": true, "name": safe_name})).await;
+                        write_json(
+                            &mut stream,
+                            "200 OK",
+                            serde_json::json!({"ok": true, "name": safe_name}),
+                        )
+                        .await;
                     }
-                    Err(e) => write_json(&mut stream, "500 Internal Server Error", serde_json::json!({"ok": false, "error": e.to_string()})).await,
+                    Err(e) => {
+                        write_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            serde_json::json!({"ok": false, "error": e.to_string()}),
+                        )
+                        .await
+                    }
                 }
             }
             "/api/upload/presets" => {
@@ -446,21 +601,52 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<SharedCompanion>) -> std
                     match std::fs::write(shared.milkdrop_dir.join(&safe_name), &body) {
                         Ok(()) => {
                             let _ = shared.callbacks.on_presets_uploaded(1);
-                            write_json(&mut stream, "200 OK", serde_json::json!({"ok": true, "count": 1})).await;
+                            write_json(
+                                &mut stream,
+                                "200 OK",
+                                serde_json::json!({"ok": true, "count": 1}),
+                            )
+                            .await;
                         }
-                        Err(e) => write_json(&mut stream, "500 Internal Server Error", serde_json::json!({"ok": false, "error": e.to_string()})).await,
+                        Err(e) => {
+                            write_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                serde_json::json!({"ok": false, "error": e.to_string()}),
+                            )
+                            .await
+                        }
                     }
                 } else {
                     match spotifast::milkdrop::unpack_presets(&body, &shared.milkdrop_dir) {
                         Ok(count) => {
                             let _ = shared.callbacks.on_presets_uploaded(count);
-                            write_json(&mut stream, "200 OK", serde_json::json!({"ok": true, "count": count})).await;
+                            write_json(
+                                &mut stream,
+                                "200 OK",
+                                serde_json::json!({"ok": true, "count": count}),
+                            )
+                            .await;
                         }
-                        Err(e) => write_json(&mut stream, "400 Bad Request", serde_json::json!({"ok": false, "error": e})).await,
+                        Err(e) => {
+                            write_json(
+                                &mut stream,
+                                "400 Bad Request",
+                                serde_json::json!({"ok": false, "error": e}),
+                            )
+                            .await
+                        }
                     }
                 }
             }
-            _ => write_json(&mut stream, "404 Not Found", serde_json::json!({"ok": false, "error": "not found"})).await,
+            _ => {
+                write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    serde_json::json!({"ok": false, "error": "not found"}),
+                )
+                .await
+            }
         }
         return Ok(());
     }
@@ -476,7 +662,10 @@ fn sanitize_filename(raw: &str, required_ext: &str) -> String {
         .collect();
     if cleaned.is_empty() || cleaned.starts_with('.') {
         format!("upload.{required_ext}")
-    } else if cleaned.to_ascii_lowercase().ends_with(&format!(".{required_ext}")) {
+    } else if cleaned
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{required_ext}"))
+    {
         cleaned
     } else {
         format!("{cleaned}.{required_ext}")
@@ -549,7 +738,7 @@ function showTab(name){
   ['auth','themes','presets'].forEach(t=>document.getElementById('tab-'+t).classList.toggle('hidden', t!==name));
 }
 async function postJson(url, data){
-  const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Spotifast-Companion':'1'},body:JSON.stringify(data)});
   return r.json();
 }
 async function startWeb(){
@@ -570,13 +759,13 @@ async function submitRedirect(){
 }
 async function uploadTheme(){
   const f = document.getElementById('themeFile').files[0]; if(!f) return;
-  const r = await fetch('/api/upload/theme?name='+encodeURIComponent(f.name),{method:'POST',body:await f.arrayBuffer()});
+  const r = await fetch('/api/upload/theme?name='+encodeURIComponent(f.name),{method:'POST',headers:{'X-Spotifast-Companion':'1'},body:await f.arrayBuffer()});
   const res = await r.json();
   statusEl.textContent = res.ok ? 'Uploaded theme '+res.name : 'Error: '+(res.error||'failed');
 }
 async function uploadPreset(){
   const f = document.getElementById('presetFile').files[0]; if(!f) return;
-  const r = await fetch('/api/upload/presets?name='+encodeURIComponent(f.name),{method:'POST',body:await f.arrayBuffer()});
+  const r = await fetch('/api/upload/presets?name='+encodeURIComponent(f.name),{method:'POST',headers:{'X-Spotifast-Companion':'1'},body:await f.arrayBuffer()});
   const res = await r.json();
   statusEl.textContent = res.ok ? 'Installed '+res.count+' preset(s)' : 'Error: '+(res.error||'failed');
 }
@@ -619,7 +808,10 @@ mod tests {
 
     #[test]
     fn sanitizes_upload_filenames() {
-        assert_eq!(sanitize_filename("../../evil/my theme!.json", "json"), "mytheme.json");
+        assert_eq!(
+            sanitize_filename("../../evil/my theme!.json", "json"),
+            "mytheme.json"
+        );
         assert_eq!(sanitize_filename("cool.milk", "milk"), "cool.milk");
         assert_eq!(sanitize_filename(".hidden", "json"), "upload.json");
     }

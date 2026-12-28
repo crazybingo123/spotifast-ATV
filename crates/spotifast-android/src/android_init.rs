@@ -14,44 +14,47 @@ use crate::tv_settings::TvSettings;
 static APP_CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 static COMPANION: OnceLock<Mutex<Option<CompanionHandle>>> = OnceLock::new();
-static AUTH_FLOW_STATE: OnceLock<Mutex<Option<ActiveAuthUrl>>> = OnceLock::new();
-
-#[derive(Clone)]
-struct ActiveAuthUrl {
-    url: String,
-    playback: bool,
-}
+static AUTH_URL_WAITER: OnceLock<Mutex<Option<std::sync::mpsc::Sender<String>>>> = OnceLock::new();
 
 fn companion_slot() -> &'static Mutex<Option<CompanionHandle>> {
     COMPANION.get_or_init(|| Mutex::new(None))
 }
 
-fn auth_url_slot() -> &'static Mutex<Option<ActiveAuthUrl>> {
-    AUTH_FLOW_STATE.get_or_init(|| Mutex::new(None))
+fn auth_waiter_slot() -> &'static Mutex<Option<std::sync::mpsc::Sender<String>>> {
+    AUTH_URL_WAITER.get_or_init(|| Mutex::new(None))
 }
 
 struct BridgeCompanionCallbacks;
 
 impl CompanionCallbacks for BridgeCompanionCallbacks {
     fn on_start_web_signin(&self, client_id: &str) -> Result<String, String> {
-        let grant = spotifast::auth::Grant::personal_web_api(client_id)
-            .map_err(|e| e.to_string())?;
-        let flow = spotifast::auth::begin(grant);
-        *auth_url_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveAuthUrl {
-            url: flow.url.clone(),
-            playback: false,
-        });
-        Ok(flow.url)
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        crate::actor::dispatch(crate::actor::ActorCommand::StartWebSignIn {
+            client_id: client_id.trim().to_string(),
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                let _ = auth_waiter_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                "timed out waiting for Spotify Web API authorization URL".to_string()
+            })
     }
 
     fn on_start_playback_signin(&self) -> Result<String, String> {
-        let grant = spotifast::auth::Grant::playback();
-        let flow = spotifast::auth::begin(grant);
-        *auth_url_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveAuthUrl {
-            url: flow.url.clone(),
-            playback: true,
-        });
-        Ok(flow.url)
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        crate::actor::dispatch(crate::actor::ActorCommand::StartPlaybackSignIn)?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                let _ = auth_waiter_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                "timed out waiting for Spotify playback authorization URL".to_string()
+            })
     }
 
     fn on_submit_redirect(&self, url: &str) -> Result<(), String> {
@@ -66,6 +69,7 @@ impl CompanionCallbacks for BridgeCompanionCallbacks {
 
     fn on_theme_uploaded(&self, name: &str) -> Result<(), String> {
         log::info!("Custom theme uploaded via LAN companion: {name}");
+        let _ = crate::actor::dispatch(crate::actor::ActorCommand::RefreshThemes);
         Ok(())
     }
 
@@ -140,7 +144,17 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
 
         ensure_rustls_provider();
         spotifast::backend::set_android_auth_url_sink(|url, playback| {
-            if let Some(handle) = companion_slot().lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            if let Some(tx) = auth_waiter_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                let _ = tx.send(url.clone());
+            }
+            if let Some(handle) = companion_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
             {
                 handle.set_auth_url(url, playback);
             }
@@ -441,7 +455,11 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStopCompanion
     _unowned_env: EnvUnowned,
     _class: JClass,
 ) {
-    if let Some(handle) = companion_slot().lock().unwrap_or_else(|p| p.into_inner()).take() {
+    if let Some(handle) = companion_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
         handle.stop();
     }
 }
@@ -495,6 +513,8 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeDispatchComma
             };
             let arg_val = read_jstring(env, &arg).unwrap_or_default();
             let cmd = match cmd_name.as_str() {
+                "play" => ActorCommand::Play,
+                "pause" => ActorCommand::Pause,
                 "play_pause" => ActorCommand::PlayPause,
                 "next" => ActorCommand::Next,
                 "previous" => ActorCommand::Previous,
@@ -514,6 +534,14 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeDispatchComma
                 "submit_redirect" => ActorCommand::SubmitRedirect { url: arg_val },
                 "demo_mode" => ActorCommand::SetDemoMode(arg_val == "true"),
                 "set_palette" => ActorCommand::SetPalette(arg_val),
+                "refresh_themes" => ActorCommand::RefreshThemes,
+                "set_audio_offset_ms" => {
+                    let Ok(ms) = arg_val.parse::<i32>() else {
+                        return Ok(false);
+                    };
+                    crate::pcm_cabi::set_audio_offset_ms(ms);
+                    return Ok(true);
+                }
                 "eq_preset" => ActorCommand::SetEqPreset(arg_val),
                 "eq_toggle" => ActorCommand::ToggleEq,
                 "eq_reset" => ActorCommand::ResetEq,

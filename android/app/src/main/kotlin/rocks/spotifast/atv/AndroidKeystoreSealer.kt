@@ -29,6 +29,7 @@ class AndroidKeystoreSealer {
         private const val TAG_LENGTH_BITS = 128
     }
 
+    @Synchronized
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
         (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -47,6 +48,18 @@ class AndroidKeystoreSealer {
         return keyGen.generateKey()
     }
 
+    @Synchronized
+    private fun resetInvalidatedKey() {
+        try {
+            val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to delete invalidated Keystore alias: ${t.javaClass.simpleName}")
+        }
+    }
+
     fun seal(secret: ByteArray, context: ByteArray): ByteArray? = try {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
@@ -59,6 +72,10 @@ class AndroidKeystoreSealer {
             System.arraycopy(iv, 0, this, 0, iv.size)
             System.arraycopy(ciphertext, 0, this, iv.size, ciphertext.size)
         }
+    } catch (_: KeyPermanentlyInvalidatedException) {
+        Log.w(TAG, "Keystore key invalidated during seal; regenerating")
+        resetInvalidatedKey()
+        null
     } catch (t: Throwable) {
         Log.e(TAG, "Keystore seal failed: ${t.javaClass.simpleName}")
         null
@@ -79,7 +96,8 @@ class AndroidKeystoreSealer {
             Log.w(TAG, "Credential AAD/tag check failed; prompting re-sign-in")
             null
         } catch (_: KeyPermanentlyInvalidatedException) {
-            Log.w(TAG, "Keystore key invalidated; prompting re-sign-in")
+            Log.w(TAG, "Keystore key invalidated; resetting alias and prompting re-sign-in")
+            resetInvalidatedKey()
             null
         } catch (t: Throwable) {
             Log.e(TAG, "Keystore open failed: ${t.javaClass.simpleName}")

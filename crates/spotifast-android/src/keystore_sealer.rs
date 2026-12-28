@@ -62,6 +62,6 @@ impl AndroidSealer for KeystoreSealer {
                 let out_arr = unsafe { JByteArray::from_raw(env, result.into_raw()) };
                 env.convert_byte_array(&out_arr)
             })
-            .map_err(|_| CredError::Unavailable)
+            .map_err(|_| CredError::Invalid)
     }
 }

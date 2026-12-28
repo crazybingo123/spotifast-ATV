@@ -16,5 +16,6 @@ object MilkDropNative {
     external fun nativeSetLocked(handle: Long, locked: Boolean)
     external fun nativeSetPresetDuration(handle: Long, seconds: Double)
     external fun nativeResetCursor(handle: Long)
+    external fun nativeSetLagFrames(handle: Long, lagFrames: Int)
     external fun nativeDestroy(handle: Long)
 }
