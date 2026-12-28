@@ -3,6 +3,7 @@ name: Android TV
 on:
   push:
     branches: [main]
+    tags: ["atv-v*"]
     paths:
       - "android/**"
       - "crates/spotifast-android/**"
@@ -18,6 +19,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/android.yml"
+
+permissions:
+  contents: write
 
 jobs:
   android-arm64:
@@ -71,3 +75,38 @@ jobs:
         with:
           name: spotifast-atv-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish GitHub prerelease for atv-v* tag
+        if: startsWith(github.ref, 'refs/tags/atv-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APK_NAME="spotifast-atv-${TAG}-arm64-v8a-debug.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          sha256sum "$APK_NAME" > checksums.txt
+          cat <<EOF > release-notes.md
+          Android TV prerelease build of Spotifast (\`arm64-v8a\`, targeting Nvidia Shield TV Pro, Android 9+ / API 28+, \`targetSdk = 35\`).
+
+          This release uses the \`atv-v*\` tag prefix so it does not trigger the upstream desktop release workflow.
+
+          ### Highlights
+          - **Full-screen 60fps MilkDrop (GLES 3.x)**: Pinned \`libprojectM\` 4.1.8 on a dedicated \`SurfaceView\` fed by Spotifast's lock-free post-EQ, pre-volume stereo ring buffer.
+          - **Offline Demo Mode**: Synthetic stereo beat/arpeggio audio and demo tracks for immediate TV testing without Spotify credentials.
+          - **Jetpack Compose Android TV UI**: Left navigation rail (\`Search\`, \`Home\`, \`Library\`, \`Now Playing\`, \`Lyrics\`, \`Equalizer\`, \`Devices\`, \`Friends\`, \`Settings\`, \`MilkDrop\`), live spectrum/oscilloscope backdrop, and dimmed-MilkDrop synced lyrics overlay.
+          - **Android TV Platform Foundation**: Hardware TEE \`AndroidKeystoreSealer\`, \`tv_settings.json\` (\`milkdrop_idle_auto_enter\` off by default), \`PlaybackService\` (\`mediaPlayback\`), Shield/USB storage volume picker, and hardened LAN Phone Companion server (port \`8990\`).
+
+          ### Sideloading
+          \`\`\`sh
+          adb install -r ${APK_NAME}
+          \`\`\`
+          Verify the download against \`checksums.txt\`.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" checksums.txt --clobber
+          else
+            gh release create "$TAG" "$APK_NAME" checksums.txt \
+              --prerelease \
+              --title "Spotifast Android TV ${TAG}" \
+              --notes-file release-notes.md
+          fi
