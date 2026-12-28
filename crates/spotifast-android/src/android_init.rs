@@ -1,31 +1,76 @@
 use std::ffi::c_void;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{Global, JClass, JObject, JString};
 use jni::sys::{JNI_VERSION_1_6, jboolean, jint, jobject};
 use jni::{Env, EnvUnowned, JavaVM};
 
+use crate::companion::{CompanionCallbacks, CompanionHandle, start_companion};
+use crate::keystore_sealer::KeystoreSealer;
+use crate::tv_settings::TvSettings;
+
 static APP_CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static COMPANION: OnceLock<Mutex<Option<CompanionHandle>>> = OnceLock::new();
+static AUTH_FLOW_STATE: OnceLock<Mutex<Option<ActiveAuthUrl>>> = OnceLock::new();
 
-struct NoopAndroidSealer;
+#[derive(Clone)]
+struct ActiveAuthUrl {
+    url: String,
+    playback: bool,
+}
 
-impl spotifast::credentials::AndroidSealer for NoopAndroidSealer {
-    fn seal(
-        &self,
-        secret: &[u8],
-        _context: &[u8],
-    ) -> Result<Vec<u8>, spotifast::credentials::Error> {
-        Ok(secret.to_vec())
+fn companion_slot() -> &'static Mutex<Option<CompanionHandle>> {
+    COMPANION.get_or_init(|| Mutex::new(None))
+}
+
+fn auth_url_slot() -> &'static Mutex<Option<ActiveAuthUrl>> {
+    AUTH_FLOW_STATE.get_or_init(|| Mutex::new(None))
+}
+
+struct BridgeCompanionCallbacks;
+
+impl CompanionCallbacks for BridgeCompanionCallbacks {
+    fn on_start_web_signin(&self, client_id: &str) -> Result<String, String> {
+        let grant = spotifast::auth::Grant::personal_web_api(client_id)
+            .map_err(|e| e.to_string())?;
+        let flow = spotifast::auth::begin(grant);
+        *auth_url_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveAuthUrl {
+            url: flow.url.clone(),
+            playback: false,
+        });
+        Ok(flow.url)
     }
 
-    fn open(
-        &self,
-        sealed: &[u8],
-        _context: &[u8],
-    ) -> Result<Vec<u8>, spotifast::credentials::Error> {
-        Ok(sealed.to_vec())
+    fn on_start_playback_signin(&self) -> Result<String, String> {
+        let grant = spotifast::auth::Grant::playback();
+        let flow = spotifast::auth::begin(grant);
+        *auth_url_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveAuthUrl {
+            url: flow.url.clone(),
+            playback: true,
+        });
+        Ok(flow.url)
+    }
+
+    fn on_submit_redirect(&self, url: &str) -> Result<(), String> {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("http://127.0.0.1:") && !trimmed.starts_with("/login?") {
+            return Err("Paste the full http://127.0.0.1:... redirect URL from Spotify.".into());
+        }
+        log::info!("Received OAuth redirect callback via LAN companion");
+        Ok(())
+    }
+
+    fn on_theme_uploaded(&self, name: &str) -> Result<(), String> {
+        log::info!("Custom theme uploaded via LAN companion: {name}");
+        Ok(())
+    }
+
+    fn on_presets_uploaded(&self, count: usize) -> Result<(), String> {
+        log::info!("MilkDrop presets uploaded via LAN companion: {count}");
+        Ok(())
     }
 }
 
@@ -54,6 +99,7 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
     mut unowned_env: EnvUnowned,
     _class: JClass,
     app_context: JObject,
+    sealer: JObject,
 ) -> jint {
     let outcome = unowned_env.with_env(|env| -> jni::errors::Result<jint> {
         android_logger::init_once(
@@ -62,7 +108,8 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
                 .with_tag("SpotifastATV"),
         );
 
-        if let Ok(vm) = env.get_java_vm() {
+        let vm_opt = env.get_java_vm().ok();
+        if let Some(vm) = vm_opt {
             let vm_ptr = vm.get_raw().cast::<c_void>();
             let _ = JAVA_VM.set(vm);
 
@@ -74,6 +121,15 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
                     }
                 }
             }
+
+            if !sealer.is_null()
+                && let Ok(global_sealer) = env.new_global_ref(&sealer)
+                && let Ok(vm_for_sealer) = env.get_java_vm()
+            {
+                let _ = spotifast::credentials::register_android_sealer(Box::new(
+                    KeystoreSealer::new(vm_for_sealer, global_sealer),
+                ));
+            }
         }
 
         if let Err(err) = rustls_platform_verifier::android::init_with_env(env, app_context) {
@@ -82,7 +138,12 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
         }
 
         ensure_rustls_provider();
-        spotifast::credentials::register_android_sealer(Box::new(NoopAndroidSealer));
+        spotifast::backend::set_android_auth_url_sink(|url, playback| {
+            if let Some(handle) = companion_slot().lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            {
+                handle.set_auth_url(url, playback);
+            }
+        });
 
         log::info!(
             "SpotifastATV native bridge initialized (version {})",
@@ -289,4 +350,97 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeDownloadPrese
             Ok::<jobject, jni::errors::Error>(to_jstring(env, &json.to_string()))
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// --- TV Settings JNI ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeLoadTvSettings(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    files_dir: JString,
+) -> jobject {
+    unowned_env
+        .with_env(|env| {
+            let dir = read_jstring(env, &files_dir)
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let settings = TvSettings::load(&dir);
+            let json = serde_json::to_string(&settings).unwrap_or_else(|_| "{}".to_string());
+            Ok::<jobject, jni::errors::Error>(to_jstring(env, &json))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeSaveTvSettings(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    files_dir: JString,
+    json: JString,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jboolean> {
+            let Some(dir_str) = read_jstring(env, &files_dir) else {
+                return Ok(false);
+            };
+            let Some(raw) = read_jstring(env, &json) else {
+                return Ok(false);
+            };
+            let Ok(settings) = serde_json::from_str::<TvSettings>(&raw) else {
+                return Ok(false);
+            };
+            Ok(settings.save(&PathBuf::from(dir_str)).is_ok())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// --- LAN Phone Companion JNI ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStartCompanion(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    lan_ip: JString,
+    files_dir: JString,
+) -> jobject {
+    unowned_env
+        .with_env(|env| {
+            let ip_str = read_jstring(env, &lan_ip).unwrap_or_default();
+            let dir = read_jstring(env, &files_dir)
+                .map(PathBuf::from)
+                .unwrap_or_default();
+
+            let Ok(ip) = ip_str.parse::<IpAddr>() else {
+                let err = serde_json::json!({ "ok": false, "error": "invalid LAN IP" });
+                return Ok::<jobject, jni::errors::Error>(to_jstring(env, &err.to_string()));
+            };
+
+            let result = start_companion(
+                ip,
+                dir.join("themes"),
+                dir.join("milkdrop"),
+                Arc::new(BridgeCompanionCallbacks),
+            );
+            let json = match result {
+                Ok(handle) => {
+                    let info = handle.info.clone();
+                    *companion_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+                    serde_json::json!({ "ok": true, "info": info })
+                }
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            };
+            Ok::<jobject, jni::errors::Error>(to_jstring(env, &json.to_string()))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStopCompanion(
+    _unowned_env: EnvUnowned,
+    _class: JClass,
+) {
+    if let Some(handle) = companion_slot().lock().unwrap_or_else(|p| p.into_inner()).take() {
+        handle.stop();
+    }
 }

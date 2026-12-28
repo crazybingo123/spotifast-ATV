@@ -862,6 +862,9 @@ pub enum Command {
         client_id: Option<String>,
     },
     CancelSignIn,
+    /// Submit a pasted OAuth redirect callback URL on Android TV.
+    #[cfg(target_os = "android")]
+    SubmitRedirect { url: String },
     SignOut,
     /// Authorize local playback on this computer (a separate browser grant).
     AuthorizePlayback,
@@ -1102,6 +1105,24 @@ pub struct LyricsRequest {
     /// The local file a `spotify:local:` track plays from, whose own
     /// lyrics come before LRCLIB's.
     pub local_file: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "android")]
+type AndroidAuthUrlSink = Box<dyn Fn(String, bool) + Send + Sync>;
+
+#[cfg(target_os = "android")]
+static ANDROID_AUTH_URL_SINK: std::sync::OnceLock<AndroidAuthUrlSink> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_android_auth_url_sink(sink: impl Fn(String, bool) + Send + Sync + 'static) {
+    let _ = ANDROID_AUTH_URL_SINK.set(Box::new(sink));
+}
+
+#[cfg(target_os = "android")]
+fn notify_android_auth_url(url: &str, playback: bool) {
+    if let Some(sink) = ANDROID_AUTH_URL_SINK.get() {
+        sink(url.to_string(), playback);
+    }
 }
 
 pub enum Event {
@@ -2203,6 +2224,8 @@ struct Worker {
     /// The plan, once the Web API has answered.
     premium: Option<bool>,
     cancel_signin: Option<watch::Sender<bool>>,
+    #[cfg(target_os = "android")]
+    redirect_tx: Option<tokio::sync::oneshot::Sender<String>>,
     authorizing_source: Option<ApiSource>,
     pending_authorization: Option<ApiSource>,
     reconnects: Vec<Instant>,
@@ -2353,6 +2376,8 @@ impl Worker {
             signed_in: false,
             premium: None,
             cancel_signin: None,
+            #[cfg(target_os = "android")]
+            redirect_tx: None,
             authorizing_source: None,
             pending_authorization: None,
             reconnects: Vec::new(),
@@ -2520,19 +2545,22 @@ impl Worker {
             self.waker.clone(),
         ));
         while let Some(command) = commands.recv().await {
-            if self.restoring_proxy
-                && !matches!(
-                    &command,
+            if self.restoring_proxy {
+                let allowed_during_restore = match &command {
                     Command::ProxyRestored { .. }
-                        | Command::ApplyProxy { .. }
-                        | Command::SignIn { .. }
-                        | Command::SignOut
-                        | Command::CancelSignIn
-                        | Command::Shutdown
-                )
-            {
-                self.waiting_for_proxy.push_back(command);
-                continue;
+                    | Command::ApplyProxy { .. }
+                    | Command::SignIn { .. }
+                    | Command::SignOut
+                    | Command::CancelSignIn
+                    | Command::Shutdown => true,
+                    #[cfg(target_os = "android")]
+                    Command::SubmitRedirect { .. } => true,
+                    _ => false,
+                };
+                if !allowed_during_restore {
+                    self.waiting_for_proxy.push_back(command);
+                    continue;
+                }
             }
             match command {
                 Command::Soloist {
@@ -2760,8 +2788,18 @@ impl Worker {
                     config,
                     client_id,
                 } => self.change_proxy(request, config, Some(client_id)),
+                #[cfg(target_os = "android")]
+                Command::SubmitRedirect { url } => {
+                    if let Some(tx) = self.redirect_tx.take() {
+                        let _ = tx.send(url);
+                    }
+                }
                 Command::CancelSignIn => {
                     self.authorization_attempt += 1;
+                    #[cfg(target_os = "android")]
+                    {
+                        self.redirect_tx = None;
+                    }
                     if let Some(cancel) = self.cancel_signin.take() {
                         self.credentials.invalidate(
                             self.authorizing_source
@@ -3818,6 +3856,7 @@ impl Worker {
                 return;
             }
         };
+        #[cfg(not(target_os = "android"))]
         let listener = match crate::auth::listen_for_redirect(grant.redirect_port) {
             Ok(listener) => listener,
             Err(error) => {
@@ -3837,6 +3876,12 @@ impl Worker {
         let flow = crate::auth::begin(grant.clone());
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.cancel_signin = Some(cancel_tx);
+        #[cfg(target_os = "android")]
+        let redirect_rx = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.redirect_tx = Some(tx);
+            rx
+        };
         self.authorizing_source = Some(source);
         self.api.set_state(source, SessionState::Authorizing);
         if primary {
@@ -3844,6 +3889,8 @@ impl Worker {
                 url: flow.url.clone(),
             }));
         }
+        #[cfg(target_os = "android")]
+        notify_android_auth_url(&flow.url, false);
         let browser_url = flow.url.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
@@ -3867,6 +3914,7 @@ impl Worker {
                 let _ = commands.send(Command::SignInEnded { source, attempt });
                 return;
             }
+            #[cfg(not(target_os = "android"))]
             if lease.current() {
                 tokio::task::spawn_blocking(move || {
                     if let Err(error) = crate::opener::open(&browser_url) {
@@ -3874,8 +3922,14 @@ impl Worker {
                     }
                 });
             }
+            #[cfg(target_os = "android")]
+            let _ = browser_url;
             let result = async {
+                #[cfg(not(target_os = "android"))]
                 let code = crate::auth::wait_for_code_on_listener(listener, &flow.state, cancel_rx)
+                    .await?;
+                #[cfg(target_os = "android")]
+                let code = crate::auth::wait_for_code_from_channel(redirect_rx, &flow.state, cancel_rx)
                     .await?;
                 let response =
                     crate::auth::exchange_code(&http, &grant, &code, &flow.verifier).await?;
@@ -4404,6 +4458,7 @@ impl Worker {
         // opening the browser (#899, as #754 did for the Web API). A busy
         // port must keep the saved grant and show the conflict, not send the
         // approval to whichever app holds the port.
+        #[cfg(not(target_os = "android"))]
         let listener = match crate::auth::listen_for_redirect(grant.redirect_port) {
             Ok(listener) => listener,
             Err(error) => {
@@ -4419,20 +4474,35 @@ impl Worker {
         let flow = crate::auth::begin(grant.clone());
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.cancel_signin = Some(cancel_tx);
+        #[cfg(target_os = "android")]
+        let redirect_rx = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.redirect_tx = Some(tx);
+            rx
+        };
         self.emit(Event::Playback(LocalPlayback::Authorizing));
-        let browser_url = flow.url.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = crate::opener::open(&browser_url) {
-                log::warn!("unable to open a browser: {error}");
-            }
-        });
+        #[cfg(target_os = "android")]
+        notify_android_auth_url(&flow.url, true);
+        #[cfg(not(target_os = "android"))]
+        {
+            let browser_url = flow.url.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = crate::opener::open(&browser_url) {
+                    log::warn!("unable to open a browser: {error}");
+                }
+            });
+        }
 
         let events = self.events.clone();
         let waker = self.waker.clone();
         let commands = self.commands.clone();
         tokio::spawn(async move {
             let result = async {
+                #[cfg(not(target_os = "android"))]
                 let code = crate::auth::wait_for_code_on_listener(listener, &flow.state, cancel_rx)
+                    .await?;
+                #[cfg(target_os = "android")]
+                let code = crate::auth::wait_for_code_from_channel(redirect_rx, &flow.state, cancel_rx)
                     .await?;
                 crate::auth::exchange_code(&http, &grant, &code, &flow.verifier).await
             }

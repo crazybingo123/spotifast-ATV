@@ -1,18 +1,25 @@
 //! Android TV native bridge for Spotifast.
 //!
-//! Milestone 0 + Milestone 1a provide:
+//! Milestone 0 + 1a + 1b provide:
 //! - Early Android runtime initialization (`android_logger`, `ndk-context`,
-//!   `rustls-platform-verifier`, `rustls` ring provider, placeholder Keystore sealer).
+//!   `rustls-platform-verifier`, `rustls` ring provider, hardware TEE
+//!   `AndroidKeystoreSealer`).
 //! - Lock-free zero-alloc C-ABI stereo PCM drain (`pcm_cabi`) for `milkdrop_jni.cpp`.
 //! - Offline runtime TV Demo Mode (`demo_mode`) with synthetic beat/arpeggio audio.
 //! - MilkDrop preset pack discovery and download (`presets`).
+//! - Android-TV-only settings persistence (`tv_settings`).
+//! - Hardened LAN Phone Companion HTTP server (`companion`, port 8990).
 //! - Smoke probes callable from Kotlin for HTTPS TLS, AAudio output, and mDNS/LAN discovery.
 
 #[cfg(target_os = "android")]
 mod android_init;
+pub mod companion;
 pub mod demo_mode;
+#[cfg(target_os = "android")]
+mod keystore_sealer;
 pub mod pcm_cabi;
 pub mod presets;
+pub mod tv_settings;
 
 /// Returns the Spotifast core version string.
 pub fn core_version() -> &'static str {

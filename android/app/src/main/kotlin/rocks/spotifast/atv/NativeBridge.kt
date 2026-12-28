@@ -7,7 +7,7 @@ object NativeBridge {
         System.loadLibrary("spotifast_android")
     }
 
-    external fun nativeInitAndroid(appContext: Context): Int
+    external fun nativeInitAndroid(appContext: Context, sealer: AndroidKeystoreSealer): Int
     external fun nativeCoreVersion(): String
     external fun nativeProbeHttpsTls(): String
     external fun nativeProbeLanAndMdns(): String
@@ -26,4 +26,12 @@ object NativeBridge {
     external fun nativeListPresets(folder: String): String
     external fun nativePresetPacksJson(): String
     external fun nativeDownloadPresetPack(packIndex: Int, folder: String): String
+
+    // Android-TV-only settings (tv_settings.json)
+    external fun nativeLoadTvSettings(filesDir: String): String
+    external fun nativeSaveTvSettings(filesDir: String, json: String): Boolean
+
+    // Hardened LAN Phone Companion (port 8990)
+    external fun nativeStartCompanion(lanIp: String, filesDir: String): String
+    external fun nativeStopCompanion()
 }

@@ -296,6 +296,53 @@ fn parse_request_line(line: &str, expected_state: &str) -> Result<String> {
     code.ok_or_else(|| anyhow!("Spotify did not return an authorization code"))
 }
 
+/// Parses a full redirected callback URL (such as
+/// `http://127.0.0.1:8989/login?code=...&state=...`) or a bare `/login?...`
+/// path and validates its PKCE `state` using [`parse_request_line`].
+pub fn parse_redirect_url(raw_url: &str, expected_state: &str) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("empty redirect URL");
+    }
+    let path_and_query = if let Some((_, rest)) = trimmed.split_once("://") {
+        let (_, path) = rest
+            .split_once('/')
+            .ok_or_else(|| anyhow!("redirect URL is missing path"))?;
+        format!("/{path}")
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        bail!("redirect URL must start with http:// or /login");
+    };
+    let path_and_query = path_and_query
+        .split('#')
+        .next()
+        .unwrap_or(&path_and_query);
+    let request_line = format!("GET {path_and_query} HTTP/1.1\r\n");
+    parse_request_line(&request_line, expected_state)
+}
+
+/// Waits for a pasted callback URL delivered via a oneshot channel (used on
+/// Android TV where a phone companion submits the loopback redirect URL).
+pub async fn wait_for_code_from_channel(
+    mut rx: tokio::sync::oneshot::Receiver<String>,
+    expected_state: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<String> {
+    let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
+    tokio::pin!(deadline);
+
+    let url = tokio::select! {
+        received = &mut rx => received.context("sign-in redirect channel closed")?,
+        _ = cancel.changed() => {
+            if *cancel.borrow() { bail!("sign-in cancelled"); }
+            return Err(anyhow!("sign-in cancelled"));
+        }
+        _ = &mut deadline => bail!("sign-in timed out; try again"),
+    };
+    parse_redirect_url(&url, expected_state)
+}
+
 pub async fn exchange_code(
     http: &reqwest::Client,
     grant: &Grant,
@@ -749,5 +796,24 @@ mod tests {
             client_known_from(reqwest::StatusCode::SERVICE_UNAVAILABLE, "{}"),
             None
         );
+    }
+
+    #[test]
+    fn parses_pasted_redirect_url() {
+        let code = parse_redirect_url(
+            "  http://127.0.0.1:8989/login?code=abc%20123&state=expected#frag  ",
+            "expected",
+        )
+        .unwrap();
+        assert_eq!(code, "abc 123");
+
+        let code = parse_redirect_url("/login?code=xyz&state=s1", "s1").unwrap();
+        assert_eq!(code, "xyz");
+
+        assert!(parse_redirect_url("http://127.0.0.1:8989/login?code=a&state=bad", "ok").is_err());
+        assert!(parse_redirect_url("http://127.0.0.1:8989/wrong?code=a&state=ok", "ok").is_err());
+        assert!(parse_redirect_url("http://127.0.0.1:8989/login?error=access_denied&state=ok", "ok").is_err());
+        assert!(parse_redirect_url("not-a-url", "ok").is_err());
+        assert!(parse_redirect_url("", "ok").is_err());
     }
 }

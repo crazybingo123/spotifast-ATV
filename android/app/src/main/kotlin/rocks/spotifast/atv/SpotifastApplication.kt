@@ -7,9 +7,13 @@ class SpotifastApplication : Application() {
     var nativeInitStatus: Int = -999
         private set
 
+    lateinit var keystoreSealer: AndroidKeystoreSealer
+        private set
+
     override fun onCreate() {
         super.onCreate()
-        nativeInitStatus = NativeBridge.nativeInitAndroid(this)
+        keystoreSealer = AndroidKeystoreSealer()
+        nativeInitStatus = NativeBridge.nativeInitAndroid(this, keystoreSealer)
         Log.i("SpotifastATV", "nativeInitAndroid returned $nativeInitStatus")
     }
 }
