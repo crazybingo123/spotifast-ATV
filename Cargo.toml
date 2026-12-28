@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/spotifast-android"]
+default-members = ["."]
+
 [package]
 name = "spotifast"
 default-run = "spotifast"
@@ -28,80 +32,31 @@ log = "0.4"
 # Watches the skins folder, so a rewritten skin is read again. Already in the
 # tree through fastframe-theme, which watches the themes folder the same way.
 notify = "9"
-# One protected-store API, with only each target's native provider below.
-# Durable Spotify grants must not be copied into ordinary state JSON.
-keyring-core = "1"
-# The whole UI. glow keeps the binary and the dependency tree small; wgpu is
-# not needed for a 2D music client.
-# AccessKit connects egui's control names, states, and actions to native screen readers.
-# The clipboard is a feature of its own since 0.37.
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"] }
+# One protected-store API; desktop targets supply keyring providers below,
+# while Android uses its injected Keystore Sealer via SealedFiles.
 # egui 0.38 bundles its monochrome emoji faces only behind
-# `monochrome_emoji_fonts`. They stay behind Spotifast's own Noto Emoji
-# (src/theme.rs) for the symbols it lacks, and fastframe-emoji paints the
-# colour picture over their glyphs. eframe's `system_fonts` and epaint's
-# `color_fonts` stay off, so egui never draws a colour emoji of its own under
-# fastframe-emoji's.
-egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
-egui_extras = { version = "0.38.0", features = ["image", "svg"] }
+# `monochrome_emoji_fonts`. Kept on Android as pure-Rust data/color types
+# (`Color32`, `Context`, etc.) so headless `app::App` and `theme.rs` stay shared.
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts", "serde"] }
 # The shared foundation of Spotifast, ZapFast, RekordFlash and TonePush
 # (crmne/fastframe). Every crate comes from the same commit; move them
 # together. This is the release-0.19 branch: 0.19.0 with fixes only, among
-# them media controls in Flatpaks on zbus 5 (#1582, #1611). Dock icons and badges share the same foundation as the tray.
-fastframe-text = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-fastframe-fonts = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-fastframe-icons = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+# them media controls in Flatpaks on zbus 5 (#1582, #1611).
 fastframe-theme = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Colour emoji in the platform's own style (Apple Color Emoji, Segoe UI
-# Emoji, the desktop's colour emoji font), in every text through its egui
-# plugin.
-fastframe-emoji = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Experiment: the generic controls (buttons, menus, toggles, settings rows,
-# dialogs) come from fastframe-ui, drawn in Spotifast's own look
-# (src/look.rs).
-fastframe-ui = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
 # Catalogs compiled from PO files at build time (see build.rs) and the
 # system's preferred languages. No libintl or runtime catalog parsing.
 fastframe-i18n = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
 # The log file for bug reports and the panic log (env_logger underneath).
 fastframe-log = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# The tray item, so closing the window can keep the music playing:
-# StatusNotifier on Linux, the notification area on Windows, the menu bar
-# on macOS.
-fastframe-tray = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Keeps the app running without a window around eframe::run_native.
-fastframe-shell = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Opens the window, and says in a native dialog why when the computer has no
-# OpenGL 2. Without its wgpu feature: MilkDrop draws in the window with glow.
-fastframe-graphics = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# The title bar the app draws itself: the header drag and double-click on
-# every platform, and on Windows and Linux the caption buttons and resizable
-# edges when the listener turns the platform's frame off.
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Self-update from GitHub releases, on the reqwest client below.
-fastframe-update = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd", features = ["reqwest"] }
 # Settings, the session, the history, caches and the credential markers
 # are replaced whole: a temporary file beside each, synced to the disk, then
 # moved over it (written through on Windows), so a crash never leaves half.
 fastframe-file = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# The device's power, session and network state: energy saver, battery,
-# display, lock, the internet's reach and cost, sleep and wake, and the App
-# Nap activity local playback holds on macOS.
-fastframe-power = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
 # The audio device stream, and the only audio output on every platform: it
 # pauses, so a paused player costs no CPU (#636), follows the default output
 # and reopens after a failure. On Linux it plays through cpal's default host:
-# PipeWire, then PulseAudio, then ALSA. librespot's own backends (rodio,
-# PulseAudio) are left out.
+# PipeWire, then PulseAudio, then ALSA. On Android it uses cpal's AAudio host.
 fastframe-audio = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# The wheel step, the Linux touchpad scale and glide, and the axis a scroll
-# gesture holds.
-fastframe-scroll = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Starting at login, with the window or in the tray (#122).
-fastframe-autostart = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# One running copy per user: a lock and a private channel that a second
-# launch and the command line hand their requests to.
-fastframe-instance = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
 # The config, state and cache folders: the per-user ones, or for a copy from
 # the portable Windows zip, spotifast-data next to the executable (#703).
 fastframe-dirs = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
@@ -109,43 +64,19 @@ fastframe-dirs = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03
 # it). Tests also pin that installed copies keep the folders they had before
 # fastframe-dirs.
 directories = "6"
-# The desktop's media controls: MPRIS on Linux, the media overlay on
-# Windows, Now Playing on macOS. The media keys and those panels send
-# commands back, and closing the window keeps the music playing.
-fastframe-now-playing = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# The desktop entry name a Flatpak exports, which the window's app id matches.
-fastframe-desktop = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
-# Reading installed fonts for MilkDrop's overlays, the Winamp playlist's
-# pixel text, and the playlist face. skrifa is the parser epaint already
-# rasterizes with, and the version has to track epaint's or the binary
-# compiles two copies of it; memmap2 keeps the search for the playlist face
-# to the few pages of each font that name it. fastframe-fonts uses both.
-skrifa = "0.44"
-memmap2 = "0.9"
-# Shaping for that pixel text (src/ui/winamp/pixel_text.rs): joining Arabic
-# letters and forming their ligatures before the line is rasterized. It is
-# the shaper epaint draws with, at the version epaint is built against, so
-# the playlist joins letters the way every other view does. Already compiled
-# for epaint and fastframe-emoji, so it adds no code to the build.
-harfrust = "0.12"
 # bmp is for Winamp skins, whose bitmaps are BMP files; gif is for Windows
 # Media Player skins, which are often drawn as GIFs. webp is for cover
 # URLs: Spotify's CDN sometimes serves the same cover as WebP, and without
 # this every size of it fails to decode and the placeholder is drawn.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp", "gif"] }
-# Inflating the zip a Winamp skin comes as (src/skin/zip.rs). Already
-# compiled for reqwest's gzip support, so this adds no code to the build.
+# Inflating the zip a Winamp skin or MilkDrop preset pack comes as (src/skin/zip.rs).
 flate2 = "1"
-# Filling glyph outlines with no anti-aliasing for the Winamp playlist's
-# text (src/ui/winamp/pixel_text.rs). Already compiled for the SVG icons
-# through egui_extras and resvg, so this adds no code to the build.
-tiny-skia = "0.11"
 # MilkDrop, as libprojectM reimplements it, for the MilkDrop window
 # (src/milkdrop.rs). Built into the binary, so it stays one file.
 projectm-sys = { version = "1.2.2", default-features = false, features = ["static"], optional = true }
 # The MilkDrop window runs as a child process with its own winit event loop
 # and OpenGL context (src/milkdrop/child.rs), because winit allows one event
-# loop per process and eframe owns the app's. These are the same versions
+# loop per process and eframe owns the main one. These are the same versions
 # eframe already pulls in, so they add no build. Only compiled with the
 # milkdrop feature.
 winit = { version = "0.30", optional = true }
@@ -206,9 +137,6 @@ tar = { version = "0.4", default-features = false }
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2"] }
 sha1 = "0.10"
 sha2 = "0.10"
-# Stops a Soloist that an earlier run left holding its data directory
-# (`soloist/mod.rs`). Already in the tree through librespot, same features.
-sysinfo = { version = "0.36", default-features = false, features = ["system"] }
 # Spotify names a Cast device by the MD5 of its friendly name (`cast.rs`).
 md-5 = "0.10"
 # Cast v2 runs over TLS with a certificate from Google's device CA, which
@@ -222,10 +150,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 ring = "0.17"
 base64 = "0.22"
-# Native asynchronous file selection on macOS, Windows and Linux desktop portals.
-rfd = "0.17.2"
 rand = "0.9"
-open = "5"
 percent-encoding = "2"
 urlencoding = "2"
 jiff = "1.0"
@@ -235,6 +160,43 @@ hmac = "0.12"
 pbkdf2 = "0.12"
 aes = "0.8"
 ctr = "0.9"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# One protected-store API, with only each target's native provider below.
+# Durable Spotify grants must not be copied into ordinary state JSON.
+keyring-core = "1"
+# The whole UI. glow keeps the binary and the dependency tree small; wgpu is
+# not needed for a 2D music client.
+# AccessKit connects egui's control names, states, and actions to native screen readers.
+# The clipboard is a feature of its own since 0.37.
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"] }
+egui_extras = { version = "0.38.0", features = ["image", "svg"] }
+fastframe-text = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-icons = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-emoji = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-ui = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-graphics = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-update = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd", features = ["reqwest"] }
+fastframe-power = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-scroll = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-now-playing = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+fastframe-desktop = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+skrifa = "0.44"
+memmap2 = "0.9"
+harfrust = "0.12"
+tiny-skia = "0.11"
+# Stops a Soloist that an earlier run left holding its data directory
+# (`soloist/mod.rs`). Already in the tree through librespot, same features.
+sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+# Native asynchronous file selection on macOS, Windows and Linux desktop portals.
+rfd = "0.17.2"
+open = "5"
 
 [target.'cfg(unix)'.dependencies]
 # Tells a Soloist that has fully exited from one still dying (`soloist/mod.rs`).
@@ -315,6 +277,13 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Android cdylib builds must unwind cleanly across UniFFI/JNI boundaries and
+# retain symbols for native crash backtraces.
+[profile.android]
+inherits = "release"
+strip = false
+panic = "unwind"
 
 # Audio decoding and immediate-mode layout are too slow at opt-level 0 to
 # audition the app in development. Keep every dependency optimized while the

@@ -166,6 +166,7 @@ impl Error {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn native_error(operation: &str, error: keyring_core::Error) -> Error {
     log::warn!(
         "credential store {operation} failed: {}",
@@ -181,6 +182,7 @@ fn native_error(operation: &str, error: keyring_core::Error) -> Error {
 /// error code. Some provider errors contain the secret or arbitrary platform
 /// data, so their own Debug/Display text is never used, except the Windows
 /// store's fixed "Windows ERROR_NAME" or "Windows error code N" (#815).
+#[cfg(not(target_os = "android"))]
 fn describe_native_error(error: &keyring_core::Error) -> String {
     use keyring_core::Error as E;
     let (kind, platform) = match error {
@@ -206,6 +208,7 @@ fn describe_native_error(error: &keyring_core::Error) -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn windows_error_code(text: &str) -> bool {
     if let Some(name) = text.strip_prefix("Windows ERROR_") {
         !name.is_empty()
@@ -265,11 +268,13 @@ trait ProtectedStore: Send {
     fn delete(&mut self, key: &str) -> Result<(), Error>;
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Default)]
 struct NativeStore {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl NativeStore {
     fn entry(&mut self, key: &str) -> Result<keyring_core::Entry, Error> {
         self.entry_with(key, None)
@@ -297,6 +302,7 @@ impl NativeStore {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl ProtectedStore for NativeStore {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         match self.entry(key)?.get_secret() {
@@ -406,20 +412,58 @@ impl<P: ProtectedStore, C: ProtectedStore> ProtectedStore for WithSealedCopy<P, 
 
 /// Encrypts a secret so only the current user can decrypt it. `context` is
 /// bound to the result: a sealed grant opens only under its own key.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 trait Sealer: Send {
     fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, Error>;
     fn open(&self, sealed: &[u8], context: &[u8]) -> Result<Vec<u8>, Error>;
 }
 
 /// Sealed grants, one file per key, replaced whole on every write.
-#[cfg(any(windows, target_os = "linux", test))]
+/// Platform sealer injected by the Android host before starting the backend.
+#[cfg(target_os = "android")]
+pub trait AndroidSealer: Send + Sync {
+    fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, Error>;
+    fn open(&self, sealed: &[u8], context: &[u8]) -> Result<Vec<u8>, Error>;
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_SEALER: std::sync::OnceLock<Box<dyn AndroidSealer>> = std::sync::OnceLock::new();
+
+/// Registers the hardware-backed Android Keystore sealer used for durable grants.
+#[cfg(target_os = "android")]
+pub fn register_android_sealer(sealer: Box<dyn AndroidSealer>) -> Result<(), &'static str> {
+    ANDROID_SEALER
+        .set(sealer)
+        .map_err(|_| "Android sealer was already registered")
+}
+
+#[cfg(target_os = "android")]
+struct RegisteredAndroidSealer;
+
+#[cfg(target_os = "android")]
+impl Sealer for RegisteredAndroidSealer {
+    fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, Error> {
+        ANDROID_SEALER
+            .get()
+            .ok_or(Error::Unavailable)?
+            .seal(secret, context)
+    }
+
+    fn open(&self, sealed: &[u8], context: &[u8]) -> Result<Vec<u8>, Error> {
+        ANDROID_SEALER
+            .get()
+            .ok_or(Error::Unavailable)?
+            .open(sealed, context)
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 struct SealedFiles<S> {
     dir: PathBuf,
     sealer: S,
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 impl<S> SealedFiles<S> {
     const MAGIC: &'static [u8] = b"spotifast-sealed-grant-1\n";
 
@@ -433,7 +477,7 @@ impl<S> SealedFiles<S> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 impl<S: Sealer> ProtectedStore for SealedFiles<S> {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let bytes = match std::fs::read(self.path(key)) {
@@ -797,7 +841,12 @@ impl Store {
         } else {
             Box::new(NativeStore::default())
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "android")]
+        let backend: Box<dyn ProtectedStore> = Box::new(SealedFiles {
+            dir: dirs.state.join("credential-storage"),
+            sealer: RegisteredAndroidSealer,
+        });
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
         let backend = Box::new(NativeStore::default());
         Self::with_backend(dirs, backend)
     }

@@ -25,6 +25,12 @@ use crate::settings::{CachedRootlist, SessionState, Settings, ThemeChoice};
 use crate::single_instance::ControlCommand;
 use crate::theme::{self, Palette};
 use crate::util;
+#[cfg(target_os = "android")]
+use crate::android_stubs::{
+    autostart as fastframe_autostart, now_playing as fastframe_now_playing,
+    scroll as fastframe_scroll, shell as fastframe_shell, tray as fastframe_tray,
+    update as fastframe_update,
+};
 use fastframe_now_playing::{
     Command as MediaCommand, NowPlaying as MediaControls, Playback as MediaPlayback,
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
@@ -5781,6 +5787,18 @@ impl App {
 
     /// Loads and applies the skin selected in settings.
     /// On failure, restores the active skin setting to avoid repeated retries.
+    #[cfg(target_os = "android")]
+    fn sync_skin(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "android")]
+    fn sync_skin(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "android")]
+    fn sync_skin(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_os = "android"))]
     fn sync_skin(&mut self, ctx: &egui::Context) {
         if self.settings.winamp_window
             && !self.winamp.is_loading()
@@ -6152,6 +6170,8 @@ impl App {
     }
 
     /// What a Windows Media Player skin sees of the player right now.
+    #[cfg(not(target_os = "android"))]
+    #[cfg(not(target_os = "android"))]
     fn wmp_deck(&self) -> crate::skin::wmp::deck::Deck {
         use crate::skin::wmp::deck::{Deck, PlayState, Song};
         let now = self.now_playing();
@@ -6226,8 +6246,16 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn run_wmp_skin(&mut self, _ctx: &egui::Context) {}
+
     /// Runs the worn Windows Media Player skin for this frame: starts it,
     /// or stops it if it came off, and does what it asks.
+    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "android")]
+    fn run_wmp_skin(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_os = "android"))]
     fn run_wmp_skin(&mut self, ctx: &egui::Context) {
         // A trip to full screen comes back to the skin as it was.
         let wearing = (self.settings.winamp_window || self.skin_return)
@@ -6313,6 +6341,8 @@ impl App {
     }
 
     /// Saves what the running skin stored with `theme.savePreference`.
+    #[cfg(not(target_os = "android"))]
+    #[cfg(not(target_os = "android"))]
     fn save_skin_preferences(&mut self, runtime: &mut crate::skin::wmp::runtime::Runtime) {
         if !std::mem::take(&mut runtime.shared.prefs_changed) {
             return;
@@ -6327,6 +6357,7 @@ impl App {
     }
 
     /// Turns what a skin asks into what the rest of the app understands.
+    #[cfg(not(target_os = "android"))]
     fn wmp_command(
         &mut self,
         command: crate::skin::wmp::deck::Command,
@@ -15165,7 +15196,14 @@ impl App {
     /// Whether `item` can start playback here: a local file only when the
     /// local files folder holds it.
     pub fn row_playable(&self, item: &PlayableItem) -> bool {
-        (crate::ui::widgets::row_playable(item) || self.local_file(item.uri()).is_some())
+        #[cfg(not(target_os = "android"))]
+        let playable = crate::ui::widgets::row_playable(item);
+        #[cfg(target_os = "android")]
+        let playable = !item.uri().is_empty()
+            && !item.uri().starts_with("spotify:local:")
+            && !matches!(item, PlayableItem::Track(track)
+                if track.is_local || track.is_playable == Some(false));
+        (playable || self.local_file(item.uri()).is_some())
             && !self.is_subscriber_only(item.uri())
     }
 
@@ -16743,13 +16781,16 @@ impl App {
                 self.open(Page::Settings);
                 // A saved search could be hiding the Client ID field the
                 // flow is about to focus, so drop it before landing.
-                crate::ui::settings::clear_search(ctx);
-                ctx.data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::unique(crate::ui::settings::PERSONAL_APP_FOCUS_ID),
-                        true,
-                    );
-                });
+                #[cfg(not(target_os = "android"))]
+                {
+                    crate::ui::settings::clear_search(ctx);
+                    ctx.data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::unique(crate::ui::settings::PERSONAL_APP_FOCUS_ID),
+                            true,
+                        );
+                    });
+                }
             }
             Action::SignOut => {
                 self.backend.send(Command::SignOut);
@@ -16925,6 +16966,7 @@ impl App {
                 if let Some(order) = playlist_order {
                     // Spotify doesn't let apps change the playlist order it
                     // keeps, so a drag in that order starts a local one.
+                    #[cfg(not(target_os = "android"))]
                     if crate::ui::sidebar::selected_sort(
                         self,
                         crate::settings::LibraryShelf::Playlists,
@@ -17226,6 +17268,7 @@ impl App {
                     ),
                 }
             }
+            #[cfg(not(target_os = "android"))]
             Action::WmpInput {
                 view,
                 input,
@@ -17290,6 +17333,7 @@ impl App {
             Action::SetCustomTitlebar(custom) => {
                 if self.settings.custom_titlebar != custom {
                     self.settings.custom_titlebar = custom;
+                    #[cfg(not(target_os = "android"))]
                     fastframe_titlebar::set_enabled(custom);
                     self.mark_settings_dirty();
                     if !self.settings.winamp_window {
@@ -17321,10 +17365,15 @@ impl App {
                 }
             }
             Action::SetPlaylistHeight(height) => {
-                self.settings.playlist_height = height.clamp(
-                    crate::skin::layout::PLAYLIST_MIN_HEIGHT,
-                    crate::skin::layout::PLAYLIST_MAX_HEIGHT,
-                );
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.settings.playlist_height = height.clamp(
+                        crate::skin::layout::PLAYLIST_MIN_HEIGHT,
+                        crate::skin::layout::PLAYLIST_MAX_HEIGHT,
+                    );
+                }
+                #[cfg(target_os = "android")]
+                let _ = height;
                 self.settings_dirty = true;
             }
             Action::ToggleWinampEq => {
@@ -18436,11 +18485,14 @@ impl App {
             self.lyrics_after_switch = false;
             self.actions.push(Action::SetLyricsFullscreen(true));
         }
+        #[cfg(not(target_os = "android"))]
         if self.settings.winamp_window {
             crate::ui::winamp::show(self, ui);
         } else {
             crate::ui::show(self, ui);
         }
+        #[cfg(target_os = "android")]
+        let _ = ui;
         self.apply_actions(ctx);
         let autoscroll = self.autoscroll.finish(
             ctx,
@@ -18466,11 +18518,14 @@ impl App {
         // The mini player shows the latest toast as plain text, unfaded.
         // A fade's frames come at the visualizers' frame rate, and none
         // while nobody can see the window.
+        #[cfg(not(target_os = "android"))]
         match crate::ui::toast_wake(ages, self.settings.winamp_window) {
             Some(Duration::ZERO) => theme::visualiser_frame(ctx, self.visualiser_fps()),
             Some(wait) => theme::repaint_after(ctx, wait),
             None => {}
         }
+        #[cfg(target_os = "android")]
+        let _ = ages;
         if let Some(wait) = self.next_accent_retry(Instant::now()) {
             ctx.request_repaint_after(wait);
         }

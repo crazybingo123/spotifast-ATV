@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
+use crate::android_stubs::{autostart as fastframe_autostart, shell as fastframe_shell};
 use librespot_core::authentication::Credentials;
 use tokio::sync::{mpsc, watch};
 
@@ -837,12 +839,14 @@ pub enum Command {
         cover: crate::playlist_cover::Cover,
         images: Vec<crate::api::models::Image>,
     },
+    #[cfg(not(target_os = "android"))]
     ChoosePlaylistCover {
         id: String,
         request: u64,
         selected:
             std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>,
     },
+    #[cfg(not(target_os = "android"))]
     ChooseLocalFilesFolder {
         selected:
             std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>,
@@ -1561,15 +1565,20 @@ impl Backend {
         if self.offline {
             return;
         }
-        let selected = rfd::AsyncFileDialog::new()
-            .set_title("Choose playlist cover")
-            .add_filter("JPEG or PNG image", &["jpg", "jpeg", "png"])
-            .pick_file();
-        self.send(Command::ChoosePlaylistCover {
-            id,
-            request,
-            selected: Box::pin(selected),
-        });
+        #[cfg(not(target_os = "android"))]
+        {
+            let selected = rfd::AsyncFileDialog::new()
+                .set_title("Choose playlist cover")
+                .add_filter("JPEG or PNG image", &["jpg", "jpeg", "png"])
+                .pick_file();
+            self.send(Command::ChoosePlaylistCover {
+                id,
+                request,
+                selected: Box::pin(selected),
+            });
+        }
+        #[cfg(target_os = "android")]
+        let _ = (id, request);
     }
 
     /// Construct the folder dialog on the UI thread, like the cover's.
@@ -1577,12 +1586,15 @@ impl Backend {
         if self.offline {
             return;
         }
-        let selected = rfd::AsyncFileDialog::new()
-            .set_title("Choose the local files folder")
-            .pick_folder();
-        self.send(Command::ChooseLocalFilesFolder {
-            selected: Box::pin(selected),
-        });
+        #[cfg(not(target_os = "android"))]
+        {
+            let selected = rfd::AsyncFileDialog::new()
+                .set_title("Choose the local files folder")
+                .pick_folder();
+            self.send(Command::ChooseLocalFilesFolder {
+                selected: Box::pin(selected),
+            });
+        }
     }
 
     pub fn api(&self, request: ApiRequest) {
@@ -2687,6 +2699,7 @@ impl Worker {
                         waker.wake();
                     });
                 }
+                #[cfg(not(target_os = "android"))]
                 Command::ChooseLocalFilesFolder { selected } => {
                     let events = self.events.clone();
                     let waker = self.waker.clone();
@@ -2713,6 +2726,7 @@ impl Worker {
                         waker.wake();
                     });
                 }
+                #[cfg(not(target_os = "android"))]
                 Command::ChoosePlaylistCover {
                     id,
                     request,

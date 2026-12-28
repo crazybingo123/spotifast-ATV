@@ -1,0 +1,30 @@
+[package]
+name = "spotifast-android"
+version = "0.19.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+description = "Android TV native bridge for Spotifast"
+publish = false
+
+[lib]
+name = "spotifast_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+spotifast = { path = "../..", default-features = false }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+if-addrs = "0.15"
+mdns-sd = "0.21"
+fastframe-audio = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk-context = "0.1"
+rustls-platform-verifier = "0.7"
+android_logger = "0.15"

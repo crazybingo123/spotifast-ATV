@@ -5,7 +5,9 @@
 //! consistent.
 
 use crate::i18n::{Locale, gettext};
-use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, Vec2};
+use egui::Color32;
+#[cfg(not(target_os = "android"))]
+use egui::{CornerRadius, Rect, Response, Sense, Stroke, Vec2};
 use std::borrow::Cow;
 
 /// A palette file from the themes directory.
@@ -267,6 +269,22 @@ pub const PLAYER_BAR_HEIGHT: f32 = 88.0;
 pub const SIDE_PANEL_MIN_WIDTH: f32 = 280.0;
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const CUSTOM_TOP_BAR_HEIGHT: f32 = 48.0;
+
+#[cfg(target_os = "android")]
+pub fn install(_ctx: &egui::Context) {}
+#[cfg(target_os = "android")]
+pub fn apply(_ctx: &egui::Context, _palette: &Palette) {}
+#[cfg(target_os = "android")]
+pub fn repaint_after(_ctx: &egui::Context, _interval: std::time::Duration) {}
+#[cfg(target_os = "android")]
+pub fn visualiser_frame(_ctx: &egui::Context, _rate: Option<u32>) {}
+
+#[cfg(not(target_os = "android"))]
+pub use desktop::*;
+
+#[cfg(not(target_os = "android"))]
+mod desktop {
+use super::*;
 
 /// Keep the custom Windows header close to its 36-point caption controls.
 /// Linux's custom title bar keeps the ordinary height.
@@ -1171,7 +1189,7 @@ pub fn visualiser_frame(ctx: &egui::Context, rate: Option<u32>) {
 /// A frame up to a millisecond early counts as on time; one drawn before
 /// that (something else asked for it) keeps the beat; and after a pause
 /// the beat starts again from now rather than rushing to catch up.
-fn next_beat(due: f64, now: f64, interval: f64) -> f64 {
+pub(super) fn next_beat(due: f64, now: f64, interval: f64) -> f64 {
     if now + 0.001 < due {
         due
     } else if now - due > interval {
@@ -1317,10 +1335,12 @@ pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Respo
 pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
     text(ui, label, regular(13.0), palette.secondary)
 }
+}
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 pub(crate) mod tests {
     use super::*;
+    use super::desktop::next_beat;
 
     /// The play disc's hover follows the palette's text (#1426): the
     /// built-in dark theme's is white as it always was, a custom theme's

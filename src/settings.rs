@@ -506,7 +506,12 @@ impl Default for Settings {
             soloist_enabled: false,
             soloist_quality: None,
             soloist_normalize: true,
-            device_name: "Spotifast".to_string(),
+            device_name: if cfg!(target_os = "android") {
+                "Spotifast TV"
+            } else {
+                "Spotifast"
+            }
+            .to_string(),
             bitrate: 320,
             normalisation: false,
             autoplay: true,

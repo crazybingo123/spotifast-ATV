@@ -1497,7 +1497,10 @@ pub enum Action {
     /// List this computer's audio outputs for the device picker.
     ListOutputDevices,
     /// Start Spotifast when the person logs in, this way, or not at all.
+    #[cfg(not(target_os = "android"))]
     SetStartWithComputer(Option<fastframe_autostart::Start>),
+    #[cfg(target_os = "android")]
+    SetStartWithComputer(Option<crate::android_stubs::autostart::Start>),
     /// Play through this output, by name; `None` is the system default.
     SetAudioDevice(Option<String>),
     /// Empty Next up of its queued songs, keeping the context's own.
@@ -1633,6 +1636,7 @@ pub enum Action {
     /// Open or close the Winamp window.
     ToggleWinampWindow,
     /// The pointer or a key on a view of a Windows Media Player skin.
+    #[cfg(not(target_os = "android"))]
     WmpInput {
         view: u32,
         input: crate::skin::wmp::runtime::Input,

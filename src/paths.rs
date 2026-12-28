@@ -108,6 +108,18 @@ impl AppDirs {
         }
     }
 
+    /// The folders an Android app provides: `files_dir` for config, state,
+    /// themes, presets, and protected credential storage, and `cache_dir` for
+    /// disposable audio and artwork caches.
+    #[cfg(target_os = "android")]
+    pub fn from_android(files_dir: PathBuf, cache_dir: PathBuf) -> Self {
+        Self {
+            config: files_dir.join("config"),
+            state: files_dir.join("state"),
+            cache: cache_dir,
+        }
+    }
+
     /// The per-user folders, which an installed copy uses whether or not
     /// this copy is portable.
     pub fn installed() -> Self {
@@ -301,7 +313,14 @@ fn account_file_name(account_id: &str) -> String {
 /// What eframe remembers about the main window, in the folder it picks
 /// itself, which on Windows is `%APPDATA%\spotifast\data`.
 pub fn installed_window_file() -> Option<PathBuf> {
-    eframe::storage_dir("spotifast").map(|dir| dir.join("app.ron"))
+    #[cfg(not(target_os = "android"))]
+    {
+        eframe::storage_dir("spotifast").map(|dir| dir.join("app.ron"))
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
 }
 
 /// Gives a portable copy that has no window file yet a copy of `from`, so

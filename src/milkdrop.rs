@@ -32,6 +32,7 @@ pub mod host;
 #[cfg(feature = "milkdrop")]
 mod offscreen;
 /// Fading text over the picture: the keys, the playing song.
+#[cfg(not(target_os = "android"))]
 pub mod overlay;
 /// The app's side of a pane's picture: the stream of frames and its child.
 #[cfg(feature = "milkdrop")]
