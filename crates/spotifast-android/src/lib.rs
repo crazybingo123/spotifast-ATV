@@ -11,6 +11,7 @@
 //! - Hardened LAN Phone Companion HTTP server (`companion`, port 8990).
 //! - Smoke probes callable from Kotlin for HTTPS TLS, AAudio output, and mDNS/LAN discovery.
 
+pub mod actor;
 #[cfg(target_os = "android")]
 mod android_init;
 pub mod companion;

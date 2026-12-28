@@ -34,4 +34,9 @@ object NativeBridge {
     // Hardened LAN Phone Companion (port 8990)
     external fun nativeStartCompanion(lanIp: String, filesDir: String): String
     external fun nativeStopCompanion()
+
+    // Headless TV App Actor
+    external fun nativeStartActor(filesDir: String, cacheDir: String)
+    external fun nativeGetSnapshotJson(): String
+    external fun nativeDispatchCommand(command: String, arg: String): Boolean
 }

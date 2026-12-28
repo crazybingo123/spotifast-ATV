@@ -59,8 +59,9 @@ impl CompanionCallbacks for BridgeCompanionCallbacks {
         if !trimmed.starts_with("http://127.0.0.1:") && !trimmed.starts_with("/login?") {
             return Err("Paste the full http://127.0.0.1:... redirect URL from Spotify.".into());
         }
-        log::info!("Received OAuth redirect callback via LAN companion");
-        Ok(())
+        crate::actor::dispatch(crate::actor::ActorCommand::SubmitRedirect {
+            url: trimmed.to_string(),
+        })
     }
 
     fn on_theme_uploaded(&self, name: &str) -> Result<(), String> {
@@ -443,4 +444,79 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStopCompanion
     if let Some(handle) = companion_slot().lock().unwrap_or_else(|p| p.into_inner()).take() {
         handle.stop();
     }
+}
+
+// --- Headless TV App Actor JNI ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStartActor(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    files_dir: JString,
+    cache_dir: JString,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let files = read_jstring(env, &files_dir)
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let cache = read_jstring(env, &cache_dir)
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        crate::actor::ensure_started(files, cache);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeGetSnapshotJson(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+) -> jobject {
+    unowned_env
+        .with_env(|env| {
+            let json = crate::actor::snapshot_json();
+            Ok::<jobject, jni::errors::Error>(to_jstring(env, &json))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeDispatchCommand(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    command: JString,
+    arg: JString,
+) -> jboolean {
+    use crate::actor::{ActorCommand, dispatch};
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jboolean> {
+            let Some(cmd_name) = read_jstring(env, &command) else {
+                return Ok(false);
+            };
+            let arg_val = read_jstring(env, &arg).unwrap_or_default();
+            let cmd = match cmd_name.as_str() {
+                "play_pause" => ActorCommand::PlayPause,
+                "next" => ActorCommand::Next,
+                "previous" => ActorCommand::Previous,
+                "seek_ms" => match arg_val.parse::<u32>() {
+                    Ok(ms) => ActorCommand::SeekMs(ms),
+                    Err(_) => return Ok(false),
+                },
+                "set_volume" => match arg_val.parse::<u8>() {
+                    Ok(v) => ActorCommand::SetVolume(v),
+                    Err(_) => return Ok(false),
+                },
+                "toggle_shuffle" => ActorCommand::ToggleShuffle,
+                "cycle_repeat" => ActorCommand::CycleRepeat,
+                "play_uri" => ActorCommand::PlayUri(arg_val),
+                "search" => ActorCommand::Search(arg_val),
+                "select_device" => ActorCommand::SelectDevice(arg_val),
+                "submit_redirect" => ActorCommand::SubmitRedirect { url: arg_val },
+                "demo_mode" => ActorCommand::SetDemoMode(arg_val == "true"),
+                "set_palette" => ActorCommand::SetPalette(arg_val),
+                _ => return Ok(false),
+            };
+            Ok(dispatch(cmd).is_ok())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
