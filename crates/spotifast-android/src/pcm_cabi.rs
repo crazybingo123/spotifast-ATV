@@ -1,16 +1,38 @@
 //! Zero-allocation C-ABI and JNI fast-path for Spotifast's lock-free
 //! post-EQ, pre-volume, pre-normalisation `AudioTap`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
-use spotifast::vis::{AudioTap, LAG, SCOPE_SAMPLES};
+use spotifast::vis::{Analyser, AudioTap, BARS, FFT_SAMPLES, LAG, SCOPE_SAMPLES};
 
 static ACTIVE_TAP: OnceLock<Arc<AudioTap>> = OnceLock::new();
+static ANALYSER: OnceLock<Mutex<Analyser>> = OnceLock::new();
+static AUDIO_OFFSET_MS: AtomicI32 = AtomicI32::new(0);
+
+/// Binds the process-wide `AudioTap` before playback starts so the MilkDrop
+/// GLES render thread and spectrum/oscilloscope visualizers share the exact
+/// tap owned by Spotifast's headless `App` / playback engine.
+pub fn set_active_tap(tap: Arc<AudioTap>) {
+    let _ = ACTIVE_TAP.set(tap);
+}
 
 /// Returns the process-wide `AudioTap` shared between playback (or Demo Mode
 /// synth), the MilkDrop GLES render thread, and spectrum/oscilloscope sampling.
 pub fn active_tap() -> &'static Arc<AudioTap> {
     ACTIVE_TAP.get_or_init(AudioTap::new)
+}
+
+/// Updates the user fine-tuning audio-sync offset in milliseconds (`-300..=300`).
+pub fn set_audio_offset_ms(offset_ms: i32) {
+    AUDIO_OFFSET_MS.store(offset_ms.clamp(-300, 300), Ordering::Relaxed);
+}
+
+fn effective_lag_frames() -> usize {
+    let offset_ms = AUDIO_OFFSET_MS.load(Ordering::Relaxed);
+    let offset_frames = (offset_ms as i64 * 44_100) / 1000;
+    (LAG as i64 + offset_frames).max(0) as usize
 }
 
 /// Returns the newest monotonic frame index currently in the stereo ring.
@@ -24,7 +46,7 @@ pub extern "C" fn spotifast_tap_latest_cursor() -> u64 {
 /// Returns the default visualizer lag in frames (44.1 kHz baseline).
 #[unsafe(no_mangle)]
 pub extern "C" fn spotifast_tap_default_lag_frames() -> u32 {
-    LAG as u32
+    effective_lag_frames() as u32
 }
 
 /// Drains up to `max_frames` interleaved stereo `f32` frames (`L, R, L, R...`)
@@ -77,50 +99,50 @@ pub unsafe extern "C" fn spotifast_tap_drain_stereo(
     written as u32
 }
 
-/// Samples normalized spectrum bars (`0.0..=1.0`) and oscilloscope waveform
-/// samples (`-1.0..=1.0`) from the active `AudioTap` using zero-allocation
-/// mono windowing. Returns `true` if non-silent signal was sampled.
+/// Samples normalized Winamp-style 512-point FFT spectrum bars (`0.0..=1.0`)
+/// and oscilloscope waveform samples (`-1.0..=1.0`) from the active `AudioTap`.
+/// Returns `true` if non-silent signal or active bars are present.
 pub fn sample_visualizer(out_bars: &mut [f32], out_scope: &mut [f32]) -> bool {
     let tap = active_tap();
+    let lag = effective_lag_frames();
     let mut mono = [0.0f32; SCOPE_SAMPLES];
-    tap.sample_mono_into(LAG, &mut mono);
+    tap.sample_mono_into(lag, &mut mono);
+
+    let mut active = false;
 
     // Copy/downsample oscilloscope waveform.
     if !out_scope.is_empty() {
         let n = out_scope.len();
         for (i, dst) in out_scope.iter_mut().enumerate() {
             let src_idx = (i * (SCOPE_SAMPLES - 1)) / n.max(1);
-            *dst = mono[src_idx].clamp(-1.0, 1.0);
+            let sample = mono[src_idx].clamp(-1.0, 1.0);
+            if sample.abs() > 0.002 {
+                active = true;
+            }
+            *dst = sample;
         }
     }
 
-    // Compute smooth per-band energy bars across log-like frequency windows.
-    let mut peak = 0.0f32;
+    // Run Spotifast's real Winamp 512-point FFT spectrum analyser.
     if !out_bars.is_empty() {
-        let bands = out_bars.len();
-        for (b, dst) in out_bars.iter_mut().enumerate() {
-            let start = (b * SCOPE_SAMPLES) / bands;
-            let end = (((b + 1) * SCOPE_SAMPLES) / bands).max(start + 1);
-            let mut sum_sq = 0.0f32;
-            let mut max_abs = 0.0f32;
-            for &s in &mono[start..end.min(SCOPE_SAMPLES)] {
-                let a = s.abs();
-                sum_sq += s * s;
-                if a > max_abs {
-                    max_abs = a;
-                }
+        let fft_start = SCOPE_SAMPLES.saturating_sub(FFT_SAMPLES);
+        let bars = {
+            let analyser = ANALYSER.get_or_init(|| Mutex::new(Analyser::default()));
+            let mut guard = analyser.lock().unwrap_or_else(|p| p.into_inner());
+            guard.step(&mono[fft_start..], Instant::now())
+        };
+        let out_len = out_bars.len();
+        for (i, dst) in out_bars.iter_mut().enumerate() {
+            let src = (i * BARS) / out_len.max(1);
+            let norm = (bars[src.min(BARS - 1)].height as f32 / 15.0).clamp(0.0, 1.0);
+            if norm > 0.002 {
+                active = true;
             }
-            let rms = (sum_sq / (end - start).max(1) as f32).sqrt();
-            // Blend RMS and peak for lively Winamp-like responsiveness.
-            let val = (rms * 1.45 + max_abs * 0.35).clamp(0.0, 1.0);
-            *dst = val;
-            if val > peak {
-                peak = val;
-            }
+            *dst = norm;
         }
     }
 
-    peak > 0.002
+    active
 }
 
 #[cfg(test)]

@@ -864,7 +864,9 @@ pub enum Command {
     CancelSignIn,
     /// Submit a pasted OAuth redirect callback URL on Android TV.
     #[cfg(target_os = "android")]
-    SubmitRedirect { url: String },
+    SubmitRedirect {
+        url: String,
+    },
     SignOut,
     /// Authorize local playback on this computer (a separate browser grant).
     AuthorizePlayback,
@@ -3929,8 +3931,9 @@ impl Worker {
                 let code = crate::auth::wait_for_code_on_listener(listener, &flow.state, cancel_rx)
                     .await?;
                 #[cfg(target_os = "android")]
-                let code = crate::auth::wait_for_code_from_channel(redirect_rx, &flow.state, cancel_rx)
-                    .await?;
+                let code =
+                    crate::auth::wait_for_code_from_channel(redirect_rx, &flow.state, cancel_rx)
+                        .await?;
                 let response =
                     crate::auth::exchange_code(&http, &grant, &code, &flow.verifier).await?;
                 crate::auth::StoredToken::from_response(&grant.client_id, response, None)
@@ -4502,8 +4505,9 @@ impl Worker {
                 let code = crate::auth::wait_for_code_on_listener(listener, &flow.state, cancel_rx)
                     .await?;
                 #[cfg(target_os = "android")]
-                let code = crate::auth::wait_for_code_from_channel(redirect_rx, &flow.state, cancel_rx)
-                    .await?;
+                let code =
+                    crate::auth::wait_for_code_from_channel(redirect_rx, &flow.state, cancel_rx)
+                        .await?;
                 crate::auth::exchange_code(&http, &grant, &code, &flow.verifier).await
             }
             .await;

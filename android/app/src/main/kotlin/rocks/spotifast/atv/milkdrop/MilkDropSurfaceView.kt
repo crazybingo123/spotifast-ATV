@@ -36,8 +36,11 @@ class MilkDropSurfaceView(
     private var renderThread: RenderThread? = null
     private val currentPreset = AtomicReference<String?>(null)
     private val locked = AtomicBoolean(false)
+    private val lockDirty = AtomicBoolean(false)
     private val pendingPresetSmooth = AtomicBoolean(false)
     private val presetDirty = AtomicBoolean(false)
+    @Volatile private var audioOffsetMs: Int = 0
+    private val offsetDirty = AtomicBoolean(false)
 
     init {
         holder.setFixedSize(renderWidth, renderHeight)
@@ -52,10 +55,24 @@ class MilkDropSurfaceView(
 
     fun setLocked(isLocked: Boolean) {
         locked.set(isLocked)
-        renderThread?.postLock(isLocked)
+        lockDirty.set(true)
+    }
+
+    fun setAudioOffsetMs(offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(-300, 300)
+        if (audioOffsetMs != clamped) {
+            audioOffsetMs = clamped
+            offsetDirty.set(true)
+        }
     }
 
     fun getCurrentFps(): Float = renderThread?.lastFps ?: 0f
+
+    private fun lagFramesForOffset(offsetMs: Int): Int {
+        // Base 200 ms sink lag @ 44.1 kHz (8820 frames), adjusted by user offset.
+        val totalMs = (200 + offsetMs).coerceIn(0, 600)
+        return (totalMs * 44_100) / 1000
+    }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -88,14 +105,12 @@ class MilkDropSurfaceView(
     ) : Thread("spotifast-milkdrop-gl") {
 
         @Volatile private var running = true
-        @Volatile private var handle = 0L
         @Volatile var lastFps: Float = 0f
             private set
 
         @Volatile private var resizeW = renderWidth
         @Volatile private var resizeH = renderHeight
         private val resizeDirty = AtomicBoolean(false)
-        private val lockDirty = AtomicBoolean(false)
 
         fun postResize(w: Int, h: Int) {
             resizeW = w
@@ -103,20 +118,13 @@ class MilkDropSurfaceView(
             resizeDirty.set(true)
         }
 
-        fun postLock(isLocked: Boolean) {
-            val h = handle
-            if (h != 0L) {
-                MilkDropNative.nativeSetLocked(h, isLocked)
-            } else {
-                lockDirty.set(true)
-            }
-        }
-
         fun stopAndJoin() {
             running = false
+            interrupt()
             try {
-                join(2000)
+                join()
             } catch (_: InterruptedException) {
+                currentThread().interrupt()
             }
         }
 
@@ -181,9 +189,9 @@ class MilkDropSurfaceView(
             EGL14.eglSwapInterval(eglDisplay, 1)
 
             val pmHandle = MilkDropNative.nativeCreate(renderWidth, renderHeight, targetFps)
-            handle = pmHandle
             if (pmHandle != 0L) {
                 MilkDropNative.nativeResetCursor(pmHandle)
+                MilkDropNative.nativeSetLagFrames(pmHandle, lagFramesForOffset(audioOffsetMs))
                 MilkDropNative.nativeSetLocked(pmHandle, locked.get())
                 currentPreset.get()?.let { path ->
                     MilkDropNative.nativeLoadPreset(pmHandle, path, false)
@@ -203,17 +211,22 @@ class MilkDropSurfaceView(
                     if (lockDirty.compareAndSet(true, false)) {
                         MilkDropNative.nativeSetLocked(pmHandle, locked.get())
                     }
+                    if (offsetDirty.compareAndSet(true, false)) {
+                        MilkDropNative.nativeSetLagFrames(pmHandle, lagFramesForOffset(audioOffsetMs))
+                    }
 
                     val flags = MilkDropNative.nativeRenderFrame(pmHandle)
                     lastFps = MilkDropNative.nativeGetFps(pmHandle)
                     if (flags != 0) {
-                        onWatchdog(flags, lastFps)
+                        val fpsSnapshot = lastFps
+                        this@MilkDropSurfaceView.post {
+                            onWatchdog(flags, fpsSnapshot)
+                        }
                     }
                     EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                 }
             } finally {
                 // Always destroy projectM before destroying the EGL context!
-                handle = 0L
                 if (pmHandle != 0L) {
                     MilkDropNative.nativeDestroy(pmHandle)
                 }

@@ -19,12 +19,17 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# Enumerate local LAN IPv4/IPv6 interfaces for the companion server probe.
 if-addrs = "0.15"
 mdns-sd = "0.21"
 fastframe-audio = { git = "https://github.com/crmne/fastframe", rev = "efeb8a9e03af6c82b6d2220e87515e6b378279dd" }
 
 [target.'cfg(target_os = "android")'.dependencies]
+# JNI bindings for Android Activity, Application, and Keystore callbacks.
 jni = "0.22"
+# Initializes the global Android JavaVM/Context required by cpal/AAudio.
 ndk-context = "0.1"
+# Uses Android's system CA trust store for reqwest/rustls TLS verification.
 rustls-platform-verifier = "0.7"
+# Routes Rust `log` records into Android logcat under the SpotifastATV tag.
 android_logger = "0.15"

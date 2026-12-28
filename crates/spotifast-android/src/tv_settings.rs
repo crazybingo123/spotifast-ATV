@@ -101,10 +101,8 @@ mod tests {
 
     #[test]
     fn round_trips_and_stays_backward_compatible() {
-        let dir = std::env::temp_dir().join(format!(
-            "spotifast-tv-settings-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("spotifast-tv-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = TvSettings::default();
         s.milkdrop_idle_auto_enter = true;

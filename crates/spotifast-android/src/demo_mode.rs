@@ -223,12 +223,12 @@ impl SynthVoice {
         ((x as f32) / (u32::MAX as f32)) * 2.0 - 1.0
     }
 
-    fn fill_stereo(&mut self, out: &mut [f32], track: &DemoTrack, playing: bool) {
+    fn fill_stereo(&mut self, out: &mut [f32], track: &DemoTrack, playing: bool, sample_rate: u32) {
         if !playing {
             out.fill(0.0);
             return;
         }
-        let sr = DEMO_SAMPLE_RATE as f32;
+        let sr = sample_rate.max(1) as f32;
         let beat_len = sr * 60.0 / track.bpm;
         let step_len = beat_len * 0.25; // 16th note
         const SCALE: [f32; 8] = [1.0, 1.189, 1.335, 1.498, 1.782, 2.0, 1.498, 1.335];
@@ -292,7 +292,7 @@ impl fastframe_audio::Render for DemoAudioOut {
         let track = &DEMO_TRACKS[self.track_index.load(Ordering::Relaxed) % DEMO_TRACKS.len()];
         let ch = self.channels.max(1) as usize;
         if ch == 2 {
-            self.voice.fill_stereo(out, track, true);
+            self.voice.fill_stereo(out, track, true, self.sample_rate);
             for s in out.iter_mut() {
                 *s *= 0.35;
             }
@@ -300,7 +300,8 @@ impl fastframe_audio::Render for DemoAudioOut {
             let frames = out.len() / ch;
             let mut tmp = [0.0f32; 2];
             for i in 0..frames {
-                self.voice.fill_stereo(&mut tmp, track, true);
+                self.voice
+                    .fill_stereo(&mut tmp, track, true, self.sample_rate);
                 let mono = (tmp[0] + tmp[1]) * 0.175;
                 for c in 0..ch {
                     out[i * ch + c] = mono;
@@ -341,7 +342,7 @@ fn run_synth(
     while running.load(Ordering::Relaxed) {
         let is_playing = playing.load(Ordering::Relaxed);
         let track = &DEMO_TRACKS[track_index.load(Ordering::Relaxed) % DEMO_TRACKS.len()];
-        voice.fill_stereo(&mut buf, track, is_playing);
+        voice.fill_stereo(&mut buf, track, is_playing, DEMO_SAMPLE_RATE);
         tap.push_stereo_f32(&buf);
 
         next_tick += chunk_dur;
@@ -362,7 +363,7 @@ mod tests {
     fn demo_synth_produces_nonzero_stereo_signal() {
         let mut voice = SynthVoice::new();
         let mut buf = [0.0f32; 512 * 2];
-        voice.fill_stereo(&mut buf, &DEMO_TRACKS[0], true);
+        voice.fill_stereo(&mut buf, &DEMO_TRACKS[0], true, DEMO_SAMPLE_RATE);
         let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(peak > 0.1, "expected audible demo beat peak, got {peak}");
     }
@@ -371,7 +372,7 @@ mod tests {
     fn demo_synth_outputs_silence_when_paused() {
         let mut voice = SynthVoice::new();
         let mut buf = [1.0f32; 128];
-        voice.fill_stereo(&mut buf, &DEMO_TRACKS[0], false);
+        voice.fill_stereo(&mut buf, &DEMO_TRACKS[0], false, DEMO_SAMPLE_RATE);
         assert!(buf.iter().all(|&s| s == 0.0));
     }
 }

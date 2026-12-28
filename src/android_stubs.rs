@@ -5,7 +5,13 @@
 //! `credentials` logic on `aarch64-linux-android` with minimal churn to
 //! upstream desktop source files.
 
-#![allow(dead_code, unused_imports, unused_variables, missing_docs, non_snake_case)]
+#![allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    missing_docs,
+    non_snake_case
+)]
 
 pub mod autostart {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,7 +270,10 @@ pub mod now_playing {
         Previous,
         Seek(Duration),
         SeekBy(i64),
-        SetPosition { track_id: String, position: Duration },
+        SetPosition {
+            track_id: String,
+            position: Duration,
+        },
         SetVolume(f64),
         SetShuffle(bool),
         SetRepeat(Repeat),
@@ -728,11 +737,7 @@ pub mod updates {
     pub fn notice(_updater: &Updater, _reason: &Unsupported, _version: &str) -> String {
         String::new()
     }
-    pub fn offer(
-        _version: &str,
-        _automatic: bool,
-        _newest_run: Option<&str>,
-    ) -> Offer {
+    pub fn offer(_version: &str, _automatic: bool, _newest_run: Option<&str>) -> Offer {
         Offer::Manual
     }
 
@@ -899,11 +904,7 @@ pub mod soloist {
         pub struct DeviceSettings;
 
         impl DeviceSettings {
-            pub fn changed(
-                _data: &std::path::Path,
-                _device: &str,
-                _prefs: &Prefs,
-            ) -> Option<Self> {
+            pub fn changed(_data: &std::path::Path, _device: &str, _prefs: &Prefs) -> Option<Self> {
                 None
             }
             pub fn request(&self) -> serde_json::Value {

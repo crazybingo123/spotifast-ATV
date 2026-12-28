@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -69,7 +70,7 @@ struct Command {
 
 struct Instance {
     uint32_t generation = 0;
-    bool alive = false;
+    std::atomic<bool> alive{false};
     projectm_handle pm = nullptr;
 
     std::mutex cmd_mutex;
@@ -88,13 +89,14 @@ struct Instance {
 };
 
 std::mutex g_table_mutex;
-std::vector<Instance*> g_slots;
+std::vector<std::shared_ptr<Instance>> g_slots;
+uint32_t g_next_generation = 1;
 
 jlong pack_handle(uint32_t index, uint32_t generation) {
     return static_cast<jlong>((static_cast<uint64_t>(generation) << 32) | index);
 }
 
-Instance* lookup_instance(jlong handle) {
+std::shared_ptr<Instance> lookup_instance(jlong handle) {
     if (handle <= 0) {
         return nullptr;
     }
@@ -104,8 +106,8 @@ Instance* lookup_instance(jlong handle) {
     if (index >= g_slots.size()) {
         return nullptr;
     }
-    Instance* inst = g_slots[index];
-    if (!inst || !inst->alive || inst->generation != gen) {
+    auto inst = g_slots[index];
+    if (!inst || !inst->alive.load(std::memory_order_acquire) || inst->generation != gen) {
         return nullptr;
     }
     return inst;
@@ -187,9 +189,9 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeCreate(
     projectm_set_hard_cut_enabled(pm, false);
     projectm_set_preset_locked(pm, false);
 
-    auto* inst = new Instance();
+    auto inst = std::make_shared<Instance>();
     inst->pm = pm;
-    inst->alive = true;
+    inst->alive.store(true, std::memory_order_release);
     inst->pcm_scratch.resize(2048 * 2, 0.0f);
     inst->last_frame = std::chrono::steady_clock::now();
     if (g_tap.default_lag) {
@@ -198,16 +200,30 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeCreate(
     if (g_tap.latest_cursor) {
         inst->pcm_cursor = g_tap.latest_cursor();
     }
-    projectm_set_preset_switch_failed_event_callback(pm, on_preset_switch_failed, inst);
+    projectm_set_preset_switch_failed_event_callback(pm, on_preset_switch_failed, inst.get());
 
     uint32_t index = 0;
-    uint32_t gen = 1;
+    uint32_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(g_table_mutex);
-        index = static_cast<uint32_t>(g_slots.size());
-        gen = index + 1;
+        gen = g_next_generation++;
+        if (gen == 0) {
+            gen = g_next_generation++;
+        }
         inst->generation = gen;
-        g_slots.push_back(inst);
+        bool reused = false;
+        for (size_t i = 0; i < g_slots.size(); ++i) {
+            if (!g_slots[i]) {
+                index = static_cast<uint32_t>(i);
+                g_slots[i] = inst;
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            index = static_cast<uint32_t>(g_slots.size());
+            g_slots.push_back(inst);
+        }
     }
 
     LOGI("Created projectM handle=%lld (%dx%d @ %d fps)",
@@ -223,7 +239,7 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeResize(
     jint width,
     jint height
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     if (!inst || !inst->pm) return;
     if (width > 0 && height > 0) {
         projectm_set_window_size(inst->pm, static_cast<size_t>(width), static_cast<size_t>(height));
@@ -236,10 +252,10 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeRenderFrame(
     jclass /*clazz*/,
     jlong handle
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     if (!inst || !inst->pm) return 0;
 
-    drain_commands(inst);
+    drain_commands(inst.get());
 
     if (g_tap.drain_stereo) {
         constexpr uint32_t kMaxFrames = 2048;
@@ -291,7 +307,7 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeGetFps(
     jclass /*clazz*/,
     jlong handle
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     return inst ? inst->last_fps.load(std::memory_order_relaxed) : 0.0f;
 }
 
@@ -303,7 +319,7 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeLoadPreset(
     jstring path,
     jboolean smooth
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     if (!inst || !path) return;
     const char* chars = env->GetStringUTFChars(path, nullptr);
     if (!chars) return;
@@ -321,7 +337,7 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeSetLocked(
     jlong handle,
     jboolean locked
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     if (!inst) return;
     std::lock_guard<std::mutex> lock(inst->cmd_mutex);
     inst->cmds.push_back(Command{CmdType::SetLocked, {}, locked == JNI_TRUE, 0.0, 0});
@@ -334,7 +350,7 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeSetPresetDuration(
     jlong handle,
     jdouble seconds
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     if (!inst) return;
     std::lock_guard<std::mutex> lock(inst->cmd_mutex);
     inst->cmds.push_back(Command{CmdType::SetDuration, {}, false, seconds, 0});
@@ -346,10 +362,24 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeResetCursor(
     jclass /*clazz*/,
     jlong handle
 ) {
-    Instance* inst = lookup_instance(handle);
+    auto inst = lookup_instance(handle);
     if (!inst) return;
     std::lock_guard<std::mutex> lock(inst->cmd_mutex);
     inst->cmds.push_back(Command{CmdType::ResetCursor, {}, false, 0.0, 0});
+}
+
+JNIEXPORT void JNICALL
+Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeSetLagFrames(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong handle,
+    jint lag_frames
+) {
+    auto inst = lookup_instance(handle);
+    if (!inst) return;
+    uint32_t clamped = lag_frames > 0 ? static_cast<uint32_t>(lag_frames) : 0u;
+    std::lock_guard<std::mutex> lock(inst->cmd_mutex);
+    inst->cmds.push_back(Command{CmdType::SetLagFrames, {}, false, 0.0, clamped});
 }
 
 JNIEXPORT void JNICALL
@@ -358,25 +388,24 @@ Java_rocks_spotifast_atv_milkdrop_MilkDropNative_nativeDestroy(
     jclass /*clazz*/,
     jlong handle
 ) {
-    Instance* inst = nullptr;
+    std::shared_ptr<Instance> inst;
     {
         std::lock_guard<std::mutex> lock(g_table_mutex);
         if (handle <= 0) return;
         uint32_t index = static_cast<uint32_t>(static_cast<uint64_t>(handle) & 0xFFFFFFFFu);
         uint32_t gen = static_cast<uint32_t>((static_cast<uint64_t>(handle) >> 32) & 0xFFFFFFFFu);
         if (index >= g_slots.size()) return;
-        Instance* candidate = g_slots[index];
-        if (!candidate || !candidate->alive || candidate->generation != gen) return;
-        candidate->alive = false;
-        g_slots[index] = nullptr;
-        inst = candidate;
+        auto candidate = g_slots[index];
+        if (!candidate || !candidate->alive.load(std::memory_order_acquire) || candidate->generation != gen) return;
+        candidate->alive.store(false, std::memory_order_release);
+        g_slots[index].reset();
+        inst = std::move(candidate);
     }
 
     if (inst->pm) {
         projectm_destroy(inst->pm);
         inst->pm = nullptr;
     }
-    delete inst;
     LOGI("Destroyed projectM handle=%lld", static_cast<long long>(handle));
 }
 

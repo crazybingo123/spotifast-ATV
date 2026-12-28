@@ -6,9 +6,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import rocks.spotifast.atv.ui.SpotifastTvApp
 import java.net.Inet4Address
+import java.net.NetworkInterface
 
 /**
- * Milestone 2 Android TV entrypoint hosting the Compose TV shell and
+ * Milestone 2+ Android TV entrypoint hosting the Compose TV shell and
  * full-screen MilkDrop GLES 3.x experience.
  */
 class MainActivity : ComponentActivity() {
@@ -28,18 +29,32 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        NativeBridge.nativeStopCompanion()
-        NativeBridge.nativeStopDemo()
+        if (!isChangingConfigurations) {
+            NativeBridge.nativeStopCompanion()
+            NativeBridge.nativeStopDemo()
+        }
         super.onDestroy()
     }
 
     private fun findActiveLanIpv4(): String? {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
-        val network = cm.activeNetwork ?: return null
-        val props = cm.getLinkProperties(network) ?: return null
-        return props.linkAddresses
-            .mapNotNull { it.address as? Inet4Address }
-            .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val network = cm?.activeNetwork
+        val fromLink = network?.let { cm.getLinkProperties(it) }
+            ?.linkAddresses
+            ?.mapNotNull { it.address as? Inet4Address }
+            ?.firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
             ?.hostAddress
+        if (fromLink != null) return fromLink
+
+        return try {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+                ?.hostAddress
+        } catch (_: Throwable) {
+            null
+        }
     }
 }

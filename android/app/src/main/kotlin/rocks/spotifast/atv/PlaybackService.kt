@@ -10,6 +10,8 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -20,6 +22,7 @@ import android.util.Log
  * Spotify Connect discovery alive when the user presses Home.
  *
  * - Acquires a `WifiManager.MulticastLock` so mDNS discovery (Cast/Sonos) works.
+ * - Exposes a `MediaSession` so TV/CEC media keys control playback globally.
  * - Requests audio focus and pauses cleanly on transient/permanent loss.
  */
 class PlaybackService : Service() {
@@ -42,13 +45,21 @@ class PlaybackService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
+    private var mediaSession: MediaSession? = null
+    private var pausedByFocusLoss = false
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            -> {
-                Log.i(TAG, "Audio focus lost ($change); pausing playback")
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                Log.i(TAG, "Audio focus lost permanently; pausing playback")
+                pausedByFocusLoss = false
+                NativeBridge.nativeDispatchCommand("pause", "")
+                NativeBridge.nativeSetDemoMuted(true)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                Log.i(TAG, "Audio focus lost transiently; pausing playback")
+                pausedByFocusLoss = true
+                NativeBridge.nativeDispatchCommand("pause", "")
                 NativeBridge.nativeSetDemoMuted(true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -56,6 +67,10 @@ class PlaybackService : Service() {
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 Log.i(TAG, "Audio focus gained")
+                if (pausedByFocusLoss) {
+                    pausedByFocusLoss = false
+                    NativeBridge.nativeDispatchCommand("play", "")
+                }
             }
         }
     }
@@ -63,6 +78,7 @@ class PlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        initMediaSession()
         acquireMulticastLock()
         requestAudioFocus()
         startForegroundCompat()
@@ -75,7 +91,51 @@ class PlaybackService : Service() {
     override fun onDestroy() {
         releaseAudioFocus()
         releaseMulticastLock()
+        mediaSession?.isActive = false
+        mediaSession?.release()
+        mediaSession = null
         super.onDestroy()
+    }
+
+    private fun initMediaSession() {
+        val session = MediaSession(this, "SpotifastTV").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    NativeBridge.nativeDispatchCommand("play", "")
+                }
+
+                override fun onPause() {
+                    NativeBridge.nativeDispatchCommand("pause", "")
+                }
+
+                override fun onSkipToNext() {
+                    NativeBridge.nativeDispatchCommand("next", "")
+                }
+
+                override fun onSkipToPrevious() {
+                    NativeBridge.nativeDispatchCommand("previous", "")
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    NativeBridge.nativeDispatchCommand("seek_ms", pos.coerceAtLeast(0L).toString())
+                }
+            })
+            setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or
+                            PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or
+                            PlaybackState.ACTION_SKIP_TO_NEXT or
+                            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                            PlaybackState.ACTION_SEEK_TO,
+                    )
+                    .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
+                    .build(),
+            )
+            isActive = true
+        }
+        mediaSession = session
     }
 
     private fun startForegroundCompat() {
@@ -84,6 +144,7 @@ class PlaybackService : Service() {
             .setContentText("Ready for playback & Spotify Connect")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
+            .setStyle(Notification.MediaStyle().setMediaSession(mediaSession?.sessionToken))
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

@@ -4,13 +4,6 @@ on:
   push:
     branches: [main]
     tags: ["atv-v*"]
-    paths:
-      - "android/**"
-      - "crates/spotifast-android/**"
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/android.yml"
   pull_request:
     paths:
       - "android/**"
@@ -19,6 +12,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/android.yml"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,35 +22,49 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Install Rust toolchain & Android target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (1.98.0) & Android target
+        uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: aarch64-linux-android
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
 
       - name: Install NDK 28.2.13676358 & CMake 3.22.1
-        run: sdkmanager "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35"
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
       - name: Run repository guard scripts
+        shell: bash
         run: |
           python3 .github/scripts/check-dependency-sources.py
           python3 .github/scripts/check-review-evidence.py
-          python3 .github/scripts/check-new-settings.py --base origin/main || true
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            python3 .github/scripts/check-new-settings.py --base origin/main
+          fi
 
       - name: Run spotifast-android host unit tests
-        run: cargo test -p spotifast-android --lib
+        run: cargo test --locked -p spotifast-android --lib
 
       - name: Build libspotifast_android.so (arm64-v8a)
         env:
@@ -88,13 +96,13 @@ jobs:
           cat <<EOF > release-notes.md
           Android TV prerelease build of Spotifast (\`arm64-v8a\`, targeting Nvidia Shield TV Pro, Android 9+ / API 28+, \`targetSdk = 35\`).
 
-          This release uses the \`atv-v*\` tag prefix so it does not trigger the upstream desktop release workflow.
+          This release uses the \`atv-v*\` tag prefix so it does not trigger the upstream desktop release or docs workflows.
 
           ### Highlights
-          - **Full-screen 60fps MilkDrop (GLES 3.x)**: Pinned \`libprojectM\` 4.1.8 on a dedicated \`SurfaceView\` fed by Spotifast's lock-free post-EQ, pre-volume stereo ring buffer.
-          - **Offline Demo Mode**: Synthetic stereo beat/arpeggio audio and demo tracks for immediate TV testing without Spotify credentials.
-          - **Jetpack Compose Android TV UI**: Left navigation rail (\`Search\`, \`Home\`, \`Library\`, \`Now Playing\`, \`Lyrics\`, \`Equalizer\`, \`Devices\`, \`Friends\`, \`Settings\`, \`MilkDrop\`), live spectrum/oscilloscope backdrop, and dimmed-MilkDrop synced lyrics overlay.
-          - **Android TV Platform Foundation**: Hardware TEE \`AndroidKeystoreSealer\`, \`tv_settings.json\` (\`milkdrop_idle_auto_enter\` off by default), \`PlaybackService\` (\`mediaPlayback\`), Shield/USB storage volume picker, and hardened LAN Phone Companion server (port \`8990\`).
+          - **Full-screen 60fps MilkDrop (GLES 3.x)**: Pinned \`libprojectM\` 4.1.8 on a dedicated \`SurfaceView\` fed by Spotifast's lock-free post-EQ, pre-volume stereo ring buffer with GL-thread-safe teardown and watchdog support.
+          - **Real headless Spotifast core wiring**: Headless actor connects to \`spotifast::backend::Backend\`, \`AppDirs::from_android\`, \`SharedEq\`, and the shared \`AudioTap\`, with Demo Mode as the signed-out fallback.
+          - **Jetpack Compose Android TV UI**: Left navigation rail (\`Search\`, \`Home\`, \`Library\`, \`Now Playing\`, \`Lyrics\`, \`Equalizer\`, \`Devices\`, \`Friends\`, \`Settings\`, \`MilkDrop\`), real FFT spectrum/oscilloscope backdrop, album-tinted + uploaded theme JSON palettes, preset-pack downloader, idle auto-enter, and synced lyrics overlay.
+          - **Android TV Platform Foundation**: Hardware TEE \`AndroidKeystoreSealer\`, \`tv_settings.json\`, \`PlaybackService\` (\`mediaPlayback\` + \`MediaSession\`), Shield/USB storage volume picker with audio permissions, Leanback banner, and hardened LAN Phone Companion server (port \`8990\`).
 
           ### Sideloading
           \`\`\`sh
@@ -110,3 +118,4 @@ jobs:
               --title "Spotifast Android TV ${TAG}" \
               --notes-file release-notes.md
           fi
+

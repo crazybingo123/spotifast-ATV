@@ -284,1063 +284,1073 @@ pub use desktop::*;
 
 #[cfg(not(target_os = "android"))]
 mod desktop {
-use super::*;
+    use super::*;
 
-/// Keep the custom Windows header close to its 36-point caption controls.
-/// Linux's custom title bar keeps the ordinary height.
-pub fn top_bar_height() -> f32 {
-    if cfg!(windows) && fastframe_titlebar::enabled() {
-        CUSTOM_TOP_BAR_HEIGHT
-    } else {
-        TOP_BAR_HEIGHT
-    }
-}
-
-/// macOS hides the titlebar and draws the window content all the way to the
-/// top edge, so whatever sits at the top of the window has to leave room for
-/// the traffic lights. Zero everywhere else, and in fullscreen, where the
-/// buttons are gone.
-pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
-    if cfg!(target_os = "macos") && !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
-    {
-        28.0
-    } else {
-        0.0
-    }
-}
-
-pub fn regular(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::Regular.font_id(size)
-}
-
-pub fn medium(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::Medium.font_id(size)
-}
-
-pub fn semibold(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::SemiBold.font_id(size)
-}
-
-pub fn bold(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::Bold.font_id(size)
-}
-
-/// How the desktop renders text, read once per process.
-///
-/// Tests use the platform's default instead of asking the desktop, so they
-/// neither wait on D-Bus nor depend on the machine's settings.
-pub fn text_rendering() -> fastframe_text::TextRendering {
-    static RENDERING: std::sync::OnceLock<fastframe_text::TextRendering> =
-        std::sync::OnceLock::new();
-    *RENDERING.get_or_init(|| {
-        if cfg!(test) {
-            fastframe_text::TextRendering::platform_default()
+    /// Keep the custom Windows header close to its 36-point caption controls.
+    /// Linux's custom title bar keeps the ordinary height.
+    pub fn top_bar_height() -> f32 {
+        if cfg!(windows) && fastframe_titlebar::enabled() {
+            CUSTOM_TOP_BAR_HEIGHT
         } else {
-            fastframe_text::detect()
+            TOP_BAR_HEIGHT
         }
-    })
-}
-
-/// Install fonts, icons, and the base style once.
-pub fn install(ctx: &egui::Context) {
-    install_fonts(ctx);
-    egui_extras::install_image_loaders(ctx);
-    fastframe_icons::install::<Icon>(ctx);
-    fastframe_titlebar::install(ctx);
-    // Keep embedded SVG UI icon textures permanently cached across hover
-    // transitions instead of letting egui's default loader evict secondary
-    // icon sizes every pass (which re-rasterises with resvg and re-uploads
-    // GPU textures on every row hover).
-    ctx.add_texture_loader(std::sync::Arc::new(SvgIconTextureLoader::default()));
-    // Colour emoji over every text egui draws (see `crate::emoji`).
-    ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
-}
-
-type SvgCacheKey = (String, egui::load::SizeHint, egui::TextureOptions);
-type SvgCacheMap = std::collections::HashMap<SvgCacheKey, (Vec2, egui::TextureHandle)>;
-
-#[derive(Default)]
-struct SvgIconTextureLoader {
-    cache: std::sync::Mutex<SvgCacheMap>,
-}
-
-impl egui::load::TextureLoader for SvgIconTextureLoader {
-    fn id(&self) -> &str {
-        concat!(module_path!(), "::SvgIconTextureLoader")
     }
 
-    fn load(
-        &self,
-        ctx: &egui::Context,
-        uri: &str,
-        texture_options: egui::TextureOptions,
-        size_hint: egui::load::SizeHint,
-    ) -> egui::load::TextureLoadResult {
-        if !(uri.starts_with("bytes://") && uri.ends_with(".svg")) {
-            return Err(egui::load::LoadError::NotSupported);
-        }
-        let key = (uri.to_owned(), size_hint, texture_options);
-        if let Ok(guard) = self.cache.lock()
-            && let Some((source_size, handle)) = guard.get(&key)
+    /// macOS hides the titlebar and draws the window content all the way to the
+    /// top edge, so whatever sits at the top of the window has to leave room for
+    /// the traffic lights. Zero everywhere else, and in fullscreen, where the
+    /// buttons are gone.
+    pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
+        if cfg!(target_os = "macos")
+            && !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
         {
-            return Ok(egui::load::TexturePoll::Ready {
-                texture: egui::load::SizedTexture::new(handle.id(), *source_size),
-            });
-        }
-        match ctx.try_load_image(uri, size_hint)? {
-            egui::load::ImagePoll::Pending { size } => {
-                Ok(egui::load::TexturePoll::Pending { size })
-            }
-            egui::load::ImagePoll::Ready { image } => {
-                let source_size = image.source_size();
-                let handle = ctx.load_texture(uri, image, texture_options);
-                let texture = egui::load::SizedTexture::new(handle.id(), source_size);
-                if let Ok(mut guard) = self.cache.lock() {
-                    if guard.len() >= 512 {
-                        guard.clear();
-                    }
-                    guard.insert(key, (source_size, handle));
-                }
-                Ok(egui::load::TexturePoll::Ready { texture })
-            }
-        }
-    }
-
-    fn forget(&self, uri: &str) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.retain(|(cached_uri, _, _), _| cached_uri != uri);
-        }
-    }
-
-    fn forget_all(&self) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.clear();
-        }
-    }
-
-    fn byte_size(&self) -> usize {
-        self.cache
-            .lock()
-            .map_or(0, |guard| guard.values().map(|(_, h)| h.byte_size()).sum())
-    }
-}
-
-/// Applies the palette to egui's own widgets so dialogs, menus, and text
-/// fields agree with the custom views.
-pub fn apply(ctx: &egui::Context, palette: &Palette) {
-    let mut style = (*ctx.global_style()).clone();
-    apply_to_style(&mut style, palette);
-    ctx.set_global_style(style);
-    crate::look::apply(ctx, palette);
-}
-
-/// Applies a palette to this view and children without changing global style.
-pub fn apply_local(ui: &mut egui::Ui, palette: &Palette) {
-    apply_to_style(ui.style_mut(), palette);
-}
-
-fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
-    let visuals = &mut style.visuals;
-    *visuals = if palette.dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    visuals.dark_mode = palette.dark;
-    // Glyph coverage, hinting and sub-pixel positions as the desktop draws
-    // them: linear coverage in both themes on Linux, where egui's dark curve
-    // (2c - c²) made text heavier than GTK's.
-    text_rendering().apply_to_visuals(visuals);
-    visuals.panel_fill = palette.panel;
-    visuals.window_fill = palette.overlay;
-    visuals.extreme_bg_color = palette.surface;
-    visuals.faint_bg_color = palette.surface;
-    visuals.code.bg_color = palette.surface;
-    visuals.override_text_color = Some(palette.text);
-    visuals.weak_text_color = Some(palette.secondary);
-    visuals.hyperlink_color = palette.text;
-    visuals.selection.bg_fill = palette.accent.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0, palette.accent);
-    visuals.window_stroke = Stroke::new(1.0, palette.outline);
-    visuals.window_corner_radius = CornerRadius::same(RADIUS + 2);
-    visuals.menu_corner_radius = CornerRadius::same(RADIUS);
-    visuals.window_shadow = egui::epaint::Shadow {
-        offset: [0, 6],
-        blur: 24,
-        spread: 0,
-        color: palette.shadow,
-    };
-    visuals.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 4],
-        blur: 16,
-        spread: 0,
-        color: palette.shadow,
-    };
-    let corner = CornerRadius::same(RADIUS_SMALL + 2);
-    for widget in [
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-        &mut visuals.widgets.open,
-    ] {
-        widget.corner_radius = corner;
-        widget.bg_stroke = Stroke::NONE;
-        widget.fg_stroke = Stroke::new(1.0, palette.text);
-        widget.expansion = 0.0;
-    }
-    visuals.widgets.noninteractive.corner_radius = corner;
-    visuals.widgets.noninteractive.bg_fill = palette.panel;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.outline);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
-    visuals.widgets.inactive.bg_fill = palette.surface;
-    visuals.widgets.inactive.weak_bg_fill = palette.surface;
-    visuals.widgets.hovered.bg_fill = palette.surface_hover;
-    visuals.widgets.hovered.weak_bg_fill = palette.surface_hover;
-    visuals.widgets.active.bg_fill = palette.surface_active;
-    visuals.widgets.active.weak_bg_fill = palette.surface_active;
-    visuals.widgets.open.bg_fill = palette.surface_hover;
-    visuals.widgets.open.weak_bg_fill = palette.surface_hover;
-    visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
-    visuals.grid.striped = false;
-    visuals.table.striped = false;
-    visuals.slider_trailing_fill = true;
-    visuals.handle_shape = egui::style::HandleShape::Circle;
-
-    use egui::FontFamily::{Monospace, Proportional};
-    use egui::{FontId, TextStyle};
-    style.text_styles = [
-        (TextStyle::Small, FontId::new(11.5, Proportional)),
-        (TextStyle::Body, FontId::new(14.0, Proportional)),
-        (TextStyle::Button, FontId::new(14.0, Proportional)),
-        (TextStyle::Heading, FontId::new(22.0, Proportional)),
-        (TextStyle::Monospace, FontId::new(13.0, Monospace)),
-    ]
-    .into();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size = Vec2::new(40.0, 28.0);
-    style.spacing.menu_margin = egui::Margin::same(6);
-    style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.scroll = egui::style::ScrollStyle {
-        bar_width: 8.0,
-        floating_width: 6.0,
-        floating_allocated_width: 0.0,
-        handle_min_length: 28.0,
-        bar_inner_margin: 3.0,
-        bar_outer_margin: 2.0,
-        dormant_background_opacity: 0.0,
-        dormant_handle_opacity: 0.0,
-        active_background_opacity: 0.0,
-        active_handle_opacity: 0.55,
-        interact_handle_opacity: 0.85,
-        foreground_color: true,
-        ..egui::style::ScrollStyle::floating()
-    };
-    style.interaction.selectable_labels = false;
-    style.interaction.tooltip_delay = 0.4;
-    style.animation_time = crate::motion::ANIMATION_TIME;
-    style.url_in_tooltip = false;
-}
-
-/// Inter at its four weights with the monochrome emoji face right behind it
-/// (so every emoji wears the same style, ahead of egui's own pair), then the
-/// installed faces for the scripts Inter lacks, drawn the way the desktop
-/// renders text.
-fn install_fonts(ctx: &egui::Context) {
-    let emoji = egui::FontData::from_static(include_bytes!("../assets/fonts/NotoEmoji.ttf"));
-    // fastframe after eef4014 draws the platform's face by default;
-    // Spotifast keeps Inter.
-    let mut fonts = fastframe_fonts::FontSetup::default()
-        .primary(fastframe_fonts::Primary::Inter)
-        .companion("noto_emoji", std::sync::Arc::new(emoji))
-        .definitions();
-    text_rendering().apply_to(&mut fonts);
-    ctx.set_fonts(fonts);
-}
-
-fastframe_icons::icons! {
-    /// Every icon the interface draws. The shared Lucide icons come from
-    /// fastframe-icons; the rest are Spotifast's own files.
-    pub enum Icon {
-        prefix: "spotifast-icon-",
-        directory: "../assets/icons/",
-        ArrowLeft => lucide "arrow-left",
-        ArrowRight => "arrow-right",
-        AudioLines => "audio-lines",
-        BadgeCheck => "badge-check",
-        Bookmark => "bookmark",
-        BookmarkFilled => "bookmark-filled",
-        Car => "car",
-        Cast => "cast",
-        Check => lucide "check",
-        ChevronDown => lucide "chevron-down",
-        ChevronLeft => lucide "chevron-left",
-        ChevronRight => lucide "chevron-right",
-        ChevronUp => lucide "chevron-up",
-        CircleAlert => lucide "circle-alert",
-        CircleCheck => lucide "circle-check",
-        CirclePlay => "circle-play",
-        CirclePlus => "circle-plus",
-        CircleX => lucide "circle-x",
-        Clock => lucide "clock",
-        Compass => "compass",
-        Copy => lucide "copy",
-        Disc => "disc-3",
-        Ellipsis => lucide "ellipsis",
-        Expand => "expand",
-        Eye => "eye",
-        EyeOff => "eye-off",
-        ExternalLink => lucide "external-link",
-        Gamepad => "gamepad-2",
-        Globe => "globe",
-        GripVertical => "grip-vertical",
-        Headphones => "headphones",
-        Heart => "heart",
-        HeartFilled => "heart-filled",
-        House => "house",
-        Info => lucide "info",
-        Laptop => "laptop",
-        Library => "library",
-        LayoutGrid => "layout-grid",
-        LayoutList => "layout-list",
-        ListEnd => "list-end",
-        ListMusic => "list-music",
-        ListPlus => "list-plus",
-        ListVideo => "list-video",
-        Loader => "loader-circle",
-        Lock => lucide "lock",
-        LogOut => lucide "log-out",
-        Mic => lucide "mic",
-        Minus => lucide "minus",
-        Monitor => lucide "monitor",
-        Moon => lucide "moon",
-        Music => "music",
-        Pause => lucide "pause",
-        PauseFilled => "pause-filled",
-        PanelLeft => lucide "panel-left",
-        PictureInPicture => "picture-in-picture",
-        Pin => lucide "pin",
-        PinOff => lucide "pin-off",
-        Pencil => lucide "pencil",
-        Play => lucide "play",
-        PlayFilled => "play-filled",
-        Plus => lucide "plus",
-        Radio => "radio",
-        Refresh => lucide "refresh-cw",
-        Repeat => "repeat",
-        Repeat1 => "repeat-1",
-        Search => lucide "search",
-        Settings => lucide "settings",
-        Shrink => "shrink",
-        Shuffle => "shuffle",
-        SkipBack => "skip-back",
-        SkipBackFilled => "skip-back-filled",
-        SkipForward => "skip-forward",
-        SkipForwardFilled => "skip-forward-filled",
-        Smartphone => lucide "smartphone",
-        Sparkles => "sparkles",
-        Speaker => "speaker",
-        Square => "square",
-        SquarePen => lucide "square-pen",
-        Sun => lucide "sun",
-        Tablet => "tablet",
-        Trash => lucide "trash-2",
-        TrendingUp => "trending-up",
-        Tv => "tv",
-        User => lucide "user",
-        Users => lucide "users",
-        Volume => "volume",
-        Volume1 => "volume-1",
-        Volume2 => lucide "volume-2",
-        VolumeX => lucide "volume-x",
-        Watch => "watch",
-        WifiOff => "wifi-off",
-        X => lucide "x",
-        Zap => "zap",
-    }
-}
-
-/// A static icon.
-pub fn icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> Response {
-    ui.add(icon.image(color, size))
-}
-
-/// Paints an icon centred in `rect` without allocating space.
-pub fn paint_icon(ui: &egui::Ui, icon: Icon, rect: egui::Rect, size: f32, color: Color32) {
-    let icon_rect = egui::Rect::from_center_size(
-        rect.center() + play_glyph_offset(icon, size),
-        Vec2::splat(size),
-    );
-    icon.image(color, size).paint_at(ui, icon_rect);
-}
-
-/// Make keyboard focus visible without changing the control's layout.
-pub fn focus_ring(ui: &egui::Ui, response: &Response) {
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.expand(2.0),
-            4.0,
-            ui.visuals().selection.stroke,
-            egui::StrokeKind::Outside,
-        );
-    }
-    if response.gained_focus() {
-        response.scroll_to_me(None);
-    }
-}
-
-/// The padding [`icon_button`] keeps around its glyph on every side. A
-/// caller that places an icon button inside a fixed box must give the box
-/// at least `size + ICON_BUTTON_PAD`: in a tighter one, egui clamps the
-/// centered layout to the box's top edge and the glyph lands off-center.
-pub const ICON_BUTTON_PAD: f32 = 12.0;
-
-/// A frameless icon control whose colour lifts on hover: a fastframe-ui
-/// icon-only button drawn with fastframe-ui's `FramelessIcon` (or
-/// [`crate::look::PlayIconStyle`] for a play triangle), at the control size
-/// nearest `size + ICON_BUTTON_PAD`.
-pub fn icon_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    size: f32,
-    color: Color32,
-    hover: Color32,
-    tooltip: &str,
-) -> Response {
-    // A hidden row button (a song row's heart and More off hover) keeps its
-    // place, focus and name but paints nothing anyway.
-    let hidden = ui.opacity() == 0.0;
-    let ctx = ui.ctx().clone();
-    let response = show_icon_button(&ctx, icon, size, color, hover, hidden, |button| {
-        ui.add(button)
-    });
-    name_icon_button(ui, response, tooltip)
-}
-
-/// An [`icon_button`] drawn at its own size centred in `rect`, without a
-/// place in `ui`'s layout or a Ui of its own, and sensed as `id`: for a
-/// button in a table's painted cell. `hidden` keeps its place, focus and
-/// name but paints nothing, where `icon_button` reads that from `ui`'s
-/// opacity.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "icon_button's own arguments and where to draw it"
-)]
-pub fn icon_button_at(
-    ui: &egui::Ui,
-    id: egui::Id,
-    rect: Rect,
-    icon: Icon,
-    size: f32,
-    color: Color32,
-    hover: Color32,
-    hidden: bool,
-    tooltip: &str,
-) -> Response {
-    let response = show_icon_button(ui.ctx(), icon, size, color, hover, hidden, |button| {
-        button.show_at(ui, id, rect)
-    });
-    name_icon_button(ui, response, tooltip)
-}
-
-/// An [`icon_button`] in `cell`, as it is in a centred, justified child Ui
-/// over the cell, without that Ui: it senses the whole cell, as `id`, and
-/// paints at its own size in the middle. `hidden` as [`icon_button_at`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "icon_button's own arguments and where to draw it"
-)]
-pub fn icon_button_in_cell(
-    ui: &egui::Ui,
-    id: egui::Id,
-    cell: Rect,
-    icon: Icon,
-    size: f32,
-    color: Color32,
-    hover: Color32,
-    hidden: bool,
-    tooltip: &str,
-) -> Response {
-    let response = show_icon_button(ui.ctx(), icon, size, color, hover, hidden, |button| {
-        button.show_in_cell(ui, id, cell)
-    });
-    name_icon_button(ui, response, tooltip)
-}
-
-/// Builds an icon button and hands it to `show`.
-fn show_icon_button(
-    ctx: &egui::Context,
-    icon: Icon,
-    size: f32,
-    color: Color32,
-    hover: Color32,
-    hidden: bool,
-    show: impl FnOnce(fastframe_ui::Button<'_>) -> Response,
-) -> Response {
-    // The control's height for its size: a bare icon button that names
-    // its icon size and no height would be the icon and the size's padding
-    // round it, 46 points rather than 38 for a 26-point icon.
-    let control = crate::look::size_for(size + ICON_BUTTON_PAD);
-    let height = icon_button_side(ctx, size);
-    let button = fastframe_ui::Button::icon_only(icon.image(Color32::WHITE, size))
-        .size(control)
-        .height(height)
-        .icon_size(size);
-    let frameless = play_glyph_offset(icon, size) == Vec2::ZERO;
-    if frameless && hidden {
-        // Hidden, it would paint nothing anyway: skip loading its icon,
-        // which every row would pay every frame.
-        show(button.style(&Unpainted))
-    } else if frameless {
-        let style = fastframe_ui::button_styles::FramelessIcon { color, hover };
-        show(button.style(&style))
-    } else {
-        let style = crate::look::PlayIconStyle {
-            icon,
-            size,
-            color,
-            hover,
-        };
-        show(button.style(&style))
-    }
-}
-
-/// Names an icon button by its tooltip and shows the tooltip.
-fn name_icon_button(ui: &egui::Ui, response: Response, tooltip: &str) -> Response {
-    // fastframe-ui names an icon-only button by its label, which it has none of.
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
-    if response.gained_focus() {
-        response.scroll_to_me(None);
-    }
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
-    }
-}
-
-/// The side of the square `icon_button` draws for a `size`-point icon:
-/// its control size's height.
-pub fn icon_button_side(ctx: &egui::Context, size: f32) -> f32 {
-    let control = crate::look::size_for(size + ICON_BUTTON_PAD);
-    fastframe_ui::tokens(ctx).shape.controls.heights[control]
-}
-
-/// The style of an icon button drawn at zero opacity, which would paint
-/// nothing: it lays out as `FramelessIcon` does.
-struct Unpainted;
-
-impl fastframe_ui::ButtonStyle for Unpainted {
-    fn paint(&self, _ui: &egui::Ui, _button: &fastframe_ui::ButtonConfiguration<'_>) {}
-
-    fn fits_icon(&self) -> bool {
-        true
-    }
-}
-
-/// Horizontal offset that optically centers play triangles.
-///
-/// Lucide includes a 1/24-width shift; a measured 3% shift centers the icon at
-/// Spotifast's sizes. Use this everywhere instead of per-call adjustments.
-pub fn play_glyph_offset(icon: Icon, icon_size: f32) -> Vec2 {
-    if matches!(icon, Icon::PlayFilled | Icon::Play) {
-        Vec2::new(icon_size * (0.03 - 1.0 / 24.0), 0.0)
-    } else {
-        Vec2::ZERO
-    }
-}
-
-/// The app's mark, the same picture as the app icon: the polished green
-/// disc with the play triangle, rasterised once per size by
-/// `util::app_icon_rgba` and drawn wherever the app shows its logo.
-pub fn logo(ui: &egui::Ui, center: egui::Pos2, diameter: f32) {
-    let ppp = ui.ctx().pixels_per_point();
-    // The raster keeps two pixels of margin on each side of the disc.
-    let pixels = (diameter * ppp).round() as usize + 4;
-    let id = egui::Id::unique(("spotifast-logo", pixels));
-    let texture = ui
-        .ctx()
-        .data(|data| data.get_temp::<egui::TextureHandle>(id))
-        .unwrap_or_else(|| {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [pixels, pixels],
-                &crate::util::app_icon_rgba(pixels),
-            );
-            let texture =
-                ui.ctx()
-                    .load_texture("spotifast-logo", image, egui::TextureOptions::LINEAR);
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(id, texture.clone()));
-            texture
-        });
-    let side = pixels as f32 / ppp;
-    let rect = egui::Rect::from_center_size(center, Vec2::splat(side));
-    ui.painter().image(
-        texture.id(),
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
-}
-
-pub fn circle_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    diameter: f32,
-    fill: Color32,
-    fill_hover: Color32,
-    icon_color: Color32,
-    tooltip: &str,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
-    paint_circle_button(
-        ui, rect, response, icon, diameter, fill, fill_hover, icon_color, tooltip,
-    )
-}
-
-/// A [`circle_button`] in `cell`, as it is in a centred, justified child Ui
-/// over the cell, without that Ui: it senses the whole cell, as `id`, and
-/// paints at `diameter` in the middle.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "circle_button's own arguments and where to draw it"
-)]
-pub fn circle_button_in_cell(
-    ui: &egui::Ui,
-    id: egui::Id,
-    cell: Rect,
-    icon: Icon,
-    diameter: f32,
-    fill: Color32,
-    fill_hover: Color32,
-    icon_color: Color32,
-    tooltip: &str,
-) -> Response {
-    use egui::emath::GuiRounding as _;
-    let cell = cell.round_ui();
-    let rect = egui::Align2::CENTER_CENTER
-        .align_size_within_rect(Vec2::splat(diameter), cell)
-        .round_ui();
-    let response = ui.interact(cell, id, Sense::click());
-    paint_circle_button(
-        ui, rect, response, icon, diameter, fill, fill_hover, icon_color, tooltip,
-    )
-}
-
-/// Names and paints a circle button at `rect`, sensed by `response`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "circle_button's own arguments and where it landed"
-)]
-fn paint_circle_button(
-    ui: &egui::Ui,
-    rect: Rect,
-    response: Response,
-    icon: Icon,
-    diameter: f32,
-    fill: Color32,
-    fill_hover: Color32,
-    icon_color: Color32,
-    tooltip: &str,
-) -> Response {
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let grow = if hovered { 1.05 } else { 1.0 };
-        let radius = diameter / 2.0 * grow;
-        let fill = if hovered { fill_hover } else { fill };
-        ui.painter().circle_filled(rect.center(), radius, fill);
-        let icon_size = diameter * 0.46;
-        let offset = play_glyph_offset(icon, icon_size);
-        let icon_rect =
-            egui::Rect::from_center_size(rect.center() + offset, Vec2::splat(icon_size));
-        icon.image(icon_color, icon_size).paint_at(ui, icon_rect);
-    }
-    focus_ring(ui, &response);
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
-    }
-}
-
-/// A disc the size of a [`circle_button`] whose icon is replaced by a
-/// spinner: the pressed play button itself shows that Spotify is reacting.
-///
-/// The arc fades in over [`crate::motion::ANIMATION_TIME`], so an answer that
-/// comes in a frame or two leaves only a faint trace instead of a dark arc
-/// flashing across the disc. It is gone the frame the button returns.
-pub fn circle_spinner(
-    ui: &mut egui::Ui,
-    diameter: f32,
-    fill: Color32,
-    spin: Color32,
-    tooltip: &str,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, ui.is_enabled(), tooltip)
-    });
-    let strength = spinner_strength(ui.ctx(), response.id.with("spinner-strength"));
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .circle_filled(rect.center(), diameter / 2.0, fill);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(
-            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-        ));
-        spinner(&mut child, diameter * 0.55, spin.gamma_multiply(strength));
-    }
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
-    }
-}
-
-/// How strongly the spinner kept under `id` is drawn, from 0 on the frame it
-/// first shows to 1 after [`crate::motion::ANIMATION_TIME`]. A spinner
-/// missing for a frame starts over, so each wait fades in its own arc.
-fn spinner_strength(ctx: &egui::Context, id: egui::Id) -> f32 {
-    let now = ctx.input(|input| input.time);
-    let frame = ctx.cumulative_frame_nr();
-    let started = ctx
-        .data(|data| data.get_temp::<(f64, u64)>(id))
-        .filter(|(_, seen)| frame.saturating_sub(*seen) <= 1)
-        .map_or(now, |(started, _)| started);
-    ctx.data_mut(|data| data.insert_temp(id, (started, frame)));
-    ((now - started) / f64::from(crate::motion::ANIMATION_TIME)).clamp(0.0, 1.0) as f32
-}
-
-/// A pill-shaped text button: filled for the primary action, outlined
-/// otherwise (fastframe-ui's `Pill`).
-pub fn pill_button(ui: &mut egui::Ui, _palette: &Palette, label: &str, primary: bool) -> Response {
-    let role = if primary {
-        fastframe_ui::ButtonRole::Primary
-    } else {
-        fastframe_ui::ButtonRole::default()
-    };
-    ui.add(
-        fastframe_ui::Button::new(label)
-            .role(role)
-            .size(fastframe_ui::Size::Medium)
-            .style(&fastframe_ui::button_styles::Pill),
-    )
-}
-
-/// A muted button with an icon and label, for row and header actions.
-pub fn soft_button(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    icon: Option<Icon>,
-    label: &str,
-    active: bool,
-) -> Response {
-    let _ = palette;
-    let mut button = fastframe_ui::Button::new(label)
-        .selected(active)
-        .size(fastframe_ui::Size::Small)
-        .style(&crate::look::SOFT);
-    if let Some(icon) = icon {
-        button = button.icon(icon.image(Color32::WHITE, 15.0));
-    }
-    ui.add(button)
-}
-
-/// A [`soft_button`] whose icon turns into a cross on hover, allowing the
-/// entry to be dismissed. The returned flag reports clicks on that cross.
-pub fn soft_button_dismiss(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    icon: Icon,
-    label: &str,
-) -> (Response, bool) {
-    soft_button_inner(ui, palette, icon, label)
-}
-
-/// The width `soft_button` gives a button without an icon, for laying out
-/// a row of them before drawing it.
-pub fn soft_button_width(ui: &egui::Ui, label: &str) -> f32 {
-    let galley = crate::bidi::layout_line(ui.painter(), label, medium(13.0), Color32::WHITE);
-    galley.size().x + 24.0
-}
-
-/// fastframe-ui's buttons have no icon that turns into a dismiss cross
-/// of its own, so this one is still drawn here.
-fn soft_button_inner(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    icon: Icon,
-    label: &str,
-) -> (Response, bool) {
-    let icon = Some(icon);
-    let active = false;
-    let dismissible = true;
-    let font = medium(13.0);
-    let color = if active { palette.window } else { palette.text };
-    let galley = crate::bidi::layout_line(ui.painter(), label, font, color);
-    let icon_size = 15.0;
-    let icon_width = if icon.is_some() { icon_size + 6.0 } else { 0.0 };
-    let padding = Vec2::new(12.0, 7.0);
-    let size = Vec2::new(galley.size().x + icon_width, galley.size().y) + padding * 2.0;
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + padding.x + icon_size / 2.0, rect.center().y),
-        Vec2::splat(icon_size),
-    );
-    // Claimed after the button, so the cross sits on top and keeps its own click.
-    let dismiss = (dismissible && icon.is_some()).then(|| {
-        let dismiss = ui.interact(
-            icon_rect.expand(3.0),
-            response.id.with("dismiss"),
-            Sense::click(),
-        );
-        dismiss.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                ui.is_enabled(),
-                format!("Remove {label}"),
-            )
-        });
-        dismiss
-    });
-    let dismissed = dismiss.as_ref().is_some_and(Response::clicked);
-    let over_dismiss = dismiss
-        .as_ref()
-        .is_some_and(|dismiss| dismiss.hovered() || dismiss.has_focus());
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered() || over_dismiss;
-        let fill = if active {
-            palette.text
-        } else if hovered {
-            palette.surface_hover
+            28.0
         } else {
-            palette.surface
-        };
-        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
-        let mut x = rect.left() + padding.x;
-        if let Some(icon) = icon {
-            let icon = if dismiss.is_some() && hovered {
-                Icon::X
-            } else {
-                icon
-            };
-            icon.image(color, icon_size).paint_at(ui, icon_rect);
-            x += icon_width;
+            0.0
         }
-        let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(pos, galley, color);
     }
-    focus_ring(ui, &response);
-    if let Some(dismiss) = dismiss {
-        focus_ring(ui, &dismiss);
+
+    pub fn regular(size: f32) -> egui::FontId {
+        fastframe_fonts::Weight::Regular.font_id(size)
     }
-    (response, dismissed)
-}
 
-/// Asks for the next frame `interval` from now, for animations that mean to
-/// run slower than the display. Since 0.37 egui keeps the whole delay
-/// instead of taking one predicted frame off it.
-pub fn repaint_after(ctx: &egui::Context, interval: std::time::Duration) {
-    ctx.request_repaint_after(interval);
-}
-
-/// Asks for a moving visualiser's next frame at `rate` frames a second, from
-/// [`crate::power::visualiser_fps`]: 0 is the display's own rate, and `None`
-/// asks for nothing, since nobody can see it.
-pub fn visualiser_frame(ctx: &egui::Context, rate: Option<u32>) {
-    let Some(rate) = rate else {
-        return;
-    };
-    if rate == 0 {
-        // The display paces it, through the vsync swap or, on Wayland, the
-        // compositor's frame callback that eframe waits for.
-        ctx.request_repaint();
-        return;
+    pub fn medium(size: f32) -> egui::FontId {
+        fastframe_fonts::Weight::Medium.font_id(size)
     }
-    let interval = 1.0 / f64::from(rate);
-    let id = egui::Id::unique("visualiser-frame-due");
-    let now = ctx.input(|input| input.time);
-    let pass = ctx.cumulative_pass_nr();
-    let (mut due, seen) = ctx
-        .data(|data| data.get_temp::<(f64, u64)>(id))
-        .unwrap_or((now, u64::MAX));
-    // Count each pass once, however many visualisers it draws.
-    if seen != pass {
-        due = next_beat(due, now, interval);
+
+    pub fn semibold(size: f32) -> egui::FontId {
+        fastframe_fonts::Weight::SemiBold.font_id(size)
     }
-    ctx.data_mut(|data| data.insert_temp(id, (due, pass)));
-    let wait = due - now;
-    if wait <= 0.0 {
-        ctx.request_repaint();
-    } else {
-        repaint_after(ctx, std::time::Duration::from_secs_f64(wait));
+
+    pub fn bold(size: f32) -> egui::FontId {
+        fastframe_fonts::Weight::Bold.font_id(size)
     }
-}
 
-/// When the frame after one drawn at `now` is due, when this one was `due`.
-///
-/// Frames are due on a fixed beat, each one interval after the last was due
-/// rather than after it was drawn, so a rate the display does not divide
-/// evenly (60 on a 144 Hz screen) still averages out to the rate asked for,
-/// and a rate equal to the display's does not slip to every other refresh.
-/// A frame up to a millisecond early counts as on time; one drawn before
-/// that (something else asked for it) keeps the beat; and after a pause
-/// the beat starts again from now rather than rushing to catch up.
-pub(super) fn next_beat(due: f64, now: f64, interval: f64) -> f64 {
-    if now + 0.001 < due {
-        due
-    } else if now - due > interval {
-        now + interval
-    } else {
-        due + interval
+    /// How the desktop renders text, read once per process.
+    ///
+    /// Tests use the platform's default instead of asking the desktop, so they
+    /// neither wait on D-Bus nor depend on the machine's settings.
+    pub fn text_rendering() -> fastframe_text::TextRendering {
+        static RENDERING: std::sync::OnceLock<fastframe_text::TextRendering> =
+            std::sync::OnceLock::new();
+        *RENDERING.get_or_init(|| {
+            if cfg!(test) {
+                fastframe_text::TextRendering::platform_default()
+            } else {
+                fastframe_text::detect()
+            }
+        })
     }
-}
 
-/// An animated busy indicator: the look's spinner, which steps ten times a
-/// second (`motion::STEPPED_FPS`, fastframe-ui's default for every
-/// indicator without a value). It holds still in a background window and
-/// under reduced motion, and asks for no frames there. It is `size` points
-/// square, as callers lay out its room (fastframe-ui's own sides come in
-/// only four sizes, 12, 14, 16 and 24 points), in the control size nearest
-/// below it.
-pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) -> Response {
-    let step = if size < 13.0 {
-        fastframe_ui::Size::XSmall
-    } else if size < 15.0 {
-        fastframe_ui::Size::Small
-    } else if size < 20.0 {
-        fastframe_ui::Size::Medium
-    } else {
-        fastframe_ui::Size::Large
-    };
-    ui.add(
-        fastframe_ui::Progress::new()
-            .color(color)
-            .size(step)
-            .width(size),
-    )
-}
+    /// Install fonts, icons, and the base style once.
+    pub fn install(ctx: &egui::Context) {
+        install_fonts(ctx);
+        egui_extras::install_image_loaders(ctx);
+        fastframe_icons::install::<Icon>(ctx);
+        fastframe_titlebar::install(ctx);
+        // Keep embedded SVG UI icon textures permanently cached across hover
+        // transitions instead of letting egui's default loader evict secondary
+        // icon sizes every pass (which re-rasterises with resvg and re-uploads
+        // GPU textures on every row hover).
+        ctx.add_texture_loader(std::sync::Arc::new(SvgIconTextureLoader::default()));
+        // Colour emoji over every text egui draws (see `crate::emoji`).
+        ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
+    }
 
-/// Truncated single-line text in a given font and colour.
-pub fn text(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    text_with_sense(ui, text, font, color, Sense::hover())
-}
+    type SvgCacheKey = (String, egui::load::SizeHint, egui::TextureOptions);
+    type SvgCacheMap = std::collections::HashMap<SvgCacheKey, (Vec2, egui::TextureHandle)>;
 
-pub fn draggable_text(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    text_with_sense(ui, text, font, color, Sense::click_and_drag())
-}
+    #[derive(Default)]
+    struct SvgIconTextureLoader {
+        cache: std::sync::Mutex<SvgCacheMap>,
+    }
 
-fn text_with_sense(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-    sense: Sense,
-) -> Response {
-    let text = text.into();
-    if crate::bidi::is_rtl(&text) {
-        // Laid out here so a cut lands at the reading end, on the left.
-        let galley = crate::bidi::layout(
-            ui.painter(),
-            &text,
-            font,
-            color,
-            ui.available_width(),
-            1,
-            Some(crate::bidi::ELLIPSIS),
+    impl egui::load::TextureLoader for SvgIconTextureLoader {
+        fn id(&self) -> &str {
+            concat!(module_path!(), "::SvgIconTextureLoader")
+        }
+
+        fn load(
+            &self,
+            ctx: &egui::Context,
+            uri: &str,
+            texture_options: egui::TextureOptions,
+            size_hint: egui::load::SizeHint,
+        ) -> egui::load::TextureLoadResult {
+            if !(uri.starts_with("bytes://") && uri.ends_with(".svg")) {
+                return Err(egui::load::LoadError::NotSupported);
+            }
+            let key = (uri.to_owned(), size_hint, texture_options);
+            if let Ok(guard) = self.cache.lock()
+                && let Some((source_size, handle)) = guard.get(&key)
+            {
+                return Ok(egui::load::TexturePoll::Ready {
+                    texture: egui::load::SizedTexture::new(handle.id(), *source_size),
+                });
+            }
+            match ctx.try_load_image(uri, size_hint)? {
+                egui::load::ImagePoll::Pending { size } => {
+                    Ok(egui::load::TexturePoll::Pending { size })
+                }
+                egui::load::ImagePoll::Ready { image } => {
+                    let source_size = image.source_size();
+                    let handle = ctx.load_texture(uri, image, texture_options);
+                    let texture = egui::load::SizedTexture::new(handle.id(), source_size);
+                    if let Ok(mut guard) = self.cache.lock() {
+                        if guard.len() >= 512 {
+                            guard.clear();
+                        }
+                        guard.insert(key, (source_size, handle));
+                    }
+                    Ok(egui::load::TexturePoll::Ready { texture })
+                }
+            }
+        }
+
+        fn forget(&self, uri: &str) {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.retain(|(cached_uri, _, _), _| cached_uri != uri);
+            }
+        }
+
+        fn forget_all(&self) {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.clear();
+            }
+        }
+
+        fn byte_size(&self) -> usize {
+            self.cache
+                .lock()
+                .map_or(0, |guard| guard.values().map(|(_, h)| h.byte_size()).sum())
+        }
+    }
+
+    /// Applies the palette to egui's own widgets so dialogs, menus, and text
+    /// fields agree with the custom views.
+    pub fn apply(ctx: &egui::Context, palette: &Palette) {
+        let mut style = (*ctx.global_style()).clone();
+        apply_to_style(&mut style, palette);
+        ctx.set_global_style(style);
+        crate::look::apply(ctx, palette);
+    }
+
+    /// Applies a palette to this view and children without changing global style.
+    pub fn apply_local(ui: &mut egui::Ui, palette: &Palette) {
+        apply_to_style(ui.style_mut(), palette);
+    }
+
+    fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
+        let visuals = &mut style.visuals;
+        *visuals = if palette.dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.dark_mode = palette.dark;
+        // Glyph coverage, hinting and sub-pixel positions as the desktop draws
+        // them: linear coverage in both themes on Linux, where egui's dark curve
+        // (2c - c²) made text heavier than GTK's.
+        text_rendering().apply_to_visuals(visuals);
+        visuals.panel_fill = palette.panel;
+        visuals.window_fill = palette.overlay;
+        visuals.extreme_bg_color = palette.surface;
+        visuals.faint_bg_color = palette.surface;
+        visuals.code.bg_color = palette.surface;
+        visuals.override_text_color = Some(palette.text);
+        visuals.weak_text_color = Some(palette.secondary);
+        visuals.hyperlink_color = palette.text;
+        visuals.selection.bg_fill = palette.accent.gamma_multiply(0.35);
+        visuals.selection.stroke = Stroke::new(1.0, palette.accent);
+        visuals.window_stroke = Stroke::new(1.0, palette.outline);
+        visuals.window_corner_radius = CornerRadius::same(RADIUS + 2);
+        visuals.menu_corner_radius = CornerRadius::same(RADIUS);
+        visuals.window_shadow = egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 24,
+            spread: 0,
+            color: palette.shadow,
+        };
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: palette.shadow,
+        };
+        let corner = CornerRadius::same(RADIUS_SMALL + 2);
+        for widget in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = corner;
+            widget.bg_stroke = Stroke::NONE;
+            widget.fg_stroke = Stroke::new(1.0, palette.text);
+            widget.expansion = 0.0;
+        }
+        visuals.widgets.noninteractive.corner_radius = corner;
+        visuals.widgets.noninteractive.bg_fill = palette.panel;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.outline);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
+        visuals.widgets.inactive.bg_fill = palette.surface;
+        visuals.widgets.inactive.weak_bg_fill = palette.surface;
+        visuals.widgets.hovered.bg_fill = palette.surface_hover;
+        visuals.widgets.hovered.weak_bg_fill = palette.surface_hover;
+        visuals.widgets.active.bg_fill = palette.surface_active;
+        visuals.widgets.active.weak_bg_fill = palette.surface_active;
+        visuals.widgets.open.bg_fill = palette.surface_hover;
+        visuals.widgets.open.weak_bg_fill = palette.surface_hover;
+        visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
+        visuals.grid.striped = false;
+        visuals.table.striped = false;
+        visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
+
+        use egui::FontFamily::{Monospace, Proportional};
+        use egui::{FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::new(11.5, Proportional)),
+            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Button, FontId::new(14.0, Proportional)),
+            (TextStyle::Heading, FontId::new(22.0, Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, Monospace)),
+        ]
+        .into();
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.interact_size = Vec2::new(40.0, 28.0);
+        style.spacing.menu_margin = egui::Margin::same(6);
+        style.spacing.window_margin = egui::Margin::same(16);
+        style.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 8.0,
+            floating_width: 6.0,
+            floating_allocated_width: 0.0,
+            handle_min_length: 28.0,
+            bar_inner_margin: 3.0,
+            bar_outer_margin: 2.0,
+            dormant_background_opacity: 0.0,
+            dormant_handle_opacity: 0.0,
+            active_background_opacity: 0.0,
+            active_handle_opacity: 0.55,
+            interact_handle_opacity: 0.85,
+            foreground_color: true,
+            ..egui::style::ScrollStyle::floating()
+        };
+        style.interaction.selectable_labels = false;
+        style.interaction.tooltip_delay = 0.4;
+        style.animation_time = crate::motion::ANIMATION_TIME;
+        style.url_in_tooltip = false;
+    }
+
+    /// Inter at its four weights with the monochrome emoji face right behind it
+    /// (so every emoji wears the same style, ahead of egui's own pair), then the
+    /// installed faces for the scripts Inter lacks, drawn the way the desktop
+    /// renders text.
+    fn install_fonts(ctx: &egui::Context) {
+        let emoji = egui::FontData::from_static(include_bytes!("../assets/fonts/NotoEmoji.ttf"));
+        // fastframe after eef4014 draws the platform's face by default;
+        // Spotifast keeps Inter.
+        let mut fonts = fastframe_fonts::FontSetup::default()
+            .primary(fastframe_fonts::Primary::Inter)
+            .companion("noto_emoji", std::sync::Arc::new(emoji))
+            .definitions();
+        text_rendering().apply_to(&mut fonts);
+        ctx.set_fonts(fonts);
+    }
+
+    fastframe_icons::icons! {
+        /// Every icon the interface draws. The shared Lucide icons come from
+        /// fastframe-icons; the rest are Spotifast's own files.
+        pub enum Icon {
+            prefix: "spotifast-icon-",
+            directory: "../assets/icons/",
+            ArrowLeft => lucide "arrow-left",
+            ArrowRight => "arrow-right",
+            AudioLines => "audio-lines",
+            BadgeCheck => "badge-check",
+            Bookmark => "bookmark",
+            BookmarkFilled => "bookmark-filled",
+            Car => "car",
+            Cast => "cast",
+            Check => lucide "check",
+            ChevronDown => lucide "chevron-down",
+            ChevronLeft => lucide "chevron-left",
+            ChevronRight => lucide "chevron-right",
+            ChevronUp => lucide "chevron-up",
+            CircleAlert => lucide "circle-alert",
+            CircleCheck => lucide "circle-check",
+            CirclePlay => "circle-play",
+            CirclePlus => "circle-plus",
+            CircleX => lucide "circle-x",
+            Clock => lucide "clock",
+            Compass => "compass",
+            Copy => lucide "copy",
+            Disc => "disc-3",
+            Ellipsis => lucide "ellipsis",
+            Expand => "expand",
+            Eye => "eye",
+            EyeOff => "eye-off",
+            ExternalLink => lucide "external-link",
+            Gamepad => "gamepad-2",
+            Globe => "globe",
+            GripVertical => "grip-vertical",
+            Headphones => "headphones",
+            Heart => "heart",
+            HeartFilled => "heart-filled",
+            House => "house",
+            Info => lucide "info",
+            Laptop => "laptop",
+            Library => "library",
+            LayoutGrid => "layout-grid",
+            LayoutList => "layout-list",
+            ListEnd => "list-end",
+            ListMusic => "list-music",
+            ListPlus => "list-plus",
+            ListVideo => "list-video",
+            Loader => "loader-circle",
+            Lock => lucide "lock",
+            LogOut => lucide "log-out",
+            Mic => lucide "mic",
+            Minus => lucide "minus",
+            Monitor => lucide "monitor",
+            Moon => lucide "moon",
+            Music => "music",
+            Pause => lucide "pause",
+            PauseFilled => "pause-filled",
+            PanelLeft => lucide "panel-left",
+            PictureInPicture => "picture-in-picture",
+            Pin => lucide "pin",
+            PinOff => lucide "pin-off",
+            Pencil => lucide "pencil",
+            Play => lucide "play",
+            PlayFilled => "play-filled",
+            Plus => lucide "plus",
+            Radio => "radio",
+            Refresh => lucide "refresh-cw",
+            Repeat => "repeat",
+            Repeat1 => "repeat-1",
+            Search => lucide "search",
+            Settings => lucide "settings",
+            Shrink => "shrink",
+            Shuffle => "shuffle",
+            SkipBack => "skip-back",
+            SkipBackFilled => "skip-back-filled",
+            SkipForward => "skip-forward",
+            SkipForwardFilled => "skip-forward-filled",
+            Smartphone => lucide "smartphone",
+            Sparkles => "sparkles",
+            Speaker => "speaker",
+            Square => "square",
+            SquarePen => lucide "square-pen",
+            Sun => lucide "sun",
+            Tablet => "tablet",
+            Trash => lucide "trash-2",
+            TrendingUp => "trending-up",
+            Tv => "tv",
+            User => lucide "user",
+            Users => lucide "users",
+            Volume => "volume",
+            Volume1 => "volume-1",
+            Volume2 => lucide "volume-2",
+            VolumeX => lucide "volume-x",
+            Watch => "watch",
+            WifiOff => "wifi-off",
+            X => lucide "x",
+            Zap => "zap",
+        }
+    }
+
+    /// A static icon.
+    pub fn icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> Response {
+        ui.add(icon.image(color, size))
+    }
+
+    /// Paints an icon centred in `rect` without allocating space.
+    pub fn paint_icon(ui: &egui::Ui, icon: Icon, rect: egui::Rect, size: f32, color: Color32) {
+        let icon_rect = egui::Rect::from_center_size(
+            rect.center() + play_glyph_offset(icon, size),
+            Vec2::splat(size),
         );
-        return ui.add(egui::Label::new(galley).selectable(false).sense(sense));
+        icon.image(color, size).paint_at(ui, icon_rect);
     }
-    ui.add(
-        egui::Label::new(egui::RichText::new(text).font(font).color(color))
-            .truncate()
-            .selectable(false)
-            .sense(sense),
-    )
-}
 
-/// Single-line text that acts like a link: underlines on hover, clickable.
-pub fn link(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    link_with_sense(ui, text, font, color, Sense::click())
-}
+    /// Make keyboard focus visible without changing the control's layout.
+    pub fn focus_ring(ui: &egui::Ui, response: &Response) {
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.expand(2.0),
+                4.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Outside,
+            );
+        }
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+    }
 
-pub fn draggable_link(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    link_with_sense(ui, text, font, color, Sense::click_and_drag())
-}
+    /// The padding [`icon_button`] keeps around its glyph on every side. A
+    /// caller that places an icon button inside a fixed box must give the box
+    /// at least `size + ICON_BUTTON_PAD`: in a tighter one, egui clamps the
+    /// centered layout to the box's top edge and the glyph lands off-center.
+    pub const ICON_BUTTON_PAD: f32 = 12.0;
 
-fn link_with_sense(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-    sense: Sense,
-) -> Response {
-    let text = text.into();
-    let response = if crate::bidi::is_rtl(&text) {
-        let galley = crate::bidi::layout(
-            ui.painter(),
-            &text,
-            font,
-            color,
-            ui.available_width(),
-            1,
-            Some(crate::bidi::ELLIPSIS),
+    /// A frameless icon control whose colour lifts on hover: a fastframe-ui
+    /// icon-only button drawn with fastframe-ui's `FramelessIcon` (or
+    /// [`crate::look::PlayIconStyle`] for a play triangle), at the control size
+    /// nearest `size + ICON_BUTTON_PAD`.
+    pub fn icon_button(
+        ui: &mut egui::Ui,
+        icon: Icon,
+        size: f32,
+        color: Color32,
+        hover: Color32,
+        tooltip: &str,
+    ) -> Response {
+        // A hidden row button (a song row's heart and More off hover) keeps its
+        // place, focus and name but paints nothing anyway.
+        let hidden = ui.opacity() == 0.0;
+        let ctx = ui.ctx().clone();
+        let response = show_icon_button(&ctx, icon, size, color, hover, hidden, |button| {
+            ui.add(button)
+        });
+        name_icon_button(ui, response, tooltip)
+    }
+
+    /// An [`icon_button`] drawn at its own size centred in `rect`, without a
+    /// place in `ui`'s layout or a Ui of its own, and sensed as `id`: for a
+    /// button in a table's painted cell. `hidden` keeps its place, focus and
+    /// name but paints nothing, where `icon_button` reads that from `ui`'s
+    /// opacity.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "icon_button's own arguments and where to draw it"
+    )]
+    pub fn icon_button_at(
+        ui: &egui::Ui,
+        id: egui::Id,
+        rect: Rect,
+        icon: Icon,
+        size: f32,
+        color: Color32,
+        hover: Color32,
+        hidden: bool,
+        tooltip: &str,
+    ) -> Response {
+        let response = show_icon_button(ui.ctx(), icon, size, color, hover, hidden, |button| {
+            button.show_at(ui, id, rect)
+        });
+        name_icon_button(ui, response, tooltip)
+    }
+
+    /// An [`icon_button`] in `cell`, as it is in a centred, justified child Ui
+    /// over the cell, without that Ui: it senses the whole cell, as `id`, and
+    /// paints at its own size in the middle. `hidden` as [`icon_button_at`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "icon_button's own arguments and where to draw it"
+    )]
+    pub fn icon_button_in_cell(
+        ui: &egui::Ui,
+        id: egui::Id,
+        cell: Rect,
+        icon: Icon,
+        size: f32,
+        color: Color32,
+        hover: Color32,
+        hidden: bool,
+        tooltip: &str,
+    ) -> Response {
+        let response = show_icon_button(ui.ctx(), icon, size, color, hover, hidden, |button| {
+            button.show_in_cell(ui, id, cell)
+        });
+        name_icon_button(ui, response, tooltip)
+    }
+
+    /// Builds an icon button and hands it to `show`.
+    fn show_icon_button(
+        ctx: &egui::Context,
+        icon: Icon,
+        size: f32,
+        color: Color32,
+        hover: Color32,
+        hidden: bool,
+        show: impl FnOnce(fastframe_ui::Button<'_>) -> Response,
+    ) -> Response {
+        // The control's height for its size: a bare icon button that names
+        // its icon size and no height would be the icon and the size's padding
+        // round it, 46 points rather than 38 for a 26-point icon.
+        let control = crate::look::size_for(size + ICON_BUTTON_PAD);
+        let height = icon_button_side(ctx, size);
+        let button = fastframe_ui::Button::icon_only(icon.image(Color32::WHITE, size))
+            .size(control)
+            .height(height)
+            .icon_size(size);
+        let frameless = play_glyph_offset(icon, size) == Vec2::ZERO;
+        if frameless && hidden {
+            // Hidden, it would paint nothing anyway: skip loading its icon,
+            // which every row would pay every frame.
+            show(button.style(&Unpainted))
+        } else if frameless {
+            let style = fastframe_ui::button_styles::FramelessIcon { color, hover };
+            show(button.style(&style))
+        } else {
+            let style = crate::look::PlayIconStyle {
+                icon,
+                size,
+                color,
+                hover,
+            };
+            show(button.style(&style))
+        }
+    }
+
+    /// Names an icon button by its tooltip and shows the tooltip.
+    fn name_icon_button(ui: &egui::Ui, response: Response, tooltip: &str) -> Response {
+        // fastframe-ui names an icon-only button by its label, which it has none of.
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip)
+        });
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        if tooltip.is_empty() {
+            response
+        } else {
+            response.on_hover_text(tooltip)
+        }
+    }
+
+    /// The side of the square `icon_button` draws for a `size`-point icon:
+    /// its control size's height.
+    pub fn icon_button_side(ctx: &egui::Context, size: f32) -> f32 {
+        let control = crate::look::size_for(size + ICON_BUTTON_PAD);
+        fastframe_ui::tokens(ctx).shape.controls.heights[control]
+    }
+
+    /// The style of an icon button drawn at zero opacity, which would paint
+    /// nothing: it lays out as `FramelessIcon` does.
+    struct Unpainted;
+
+    impl fastframe_ui::ButtonStyle for Unpainted {
+        fn paint(&self, _ui: &egui::Ui, _button: &fastframe_ui::ButtonConfiguration<'_>) {}
+
+        fn fits_icon(&self) -> bool {
+            true
+        }
+    }
+
+    /// Horizontal offset that optically centers play triangles.
+    ///
+    /// Lucide includes a 1/24-width shift; a measured 3% shift centers the icon at
+    /// Spotifast's sizes. Use this everywhere instead of per-call adjustments.
+    pub fn play_glyph_offset(icon: Icon, icon_size: f32) -> Vec2 {
+        if matches!(icon, Icon::PlayFilled | Icon::Play) {
+            Vec2::new(icon_size * (0.03 - 1.0 / 24.0), 0.0)
+        } else {
+            Vec2::ZERO
+        }
+    }
+
+    /// The app's mark, the same picture as the app icon: the polished green
+    /// disc with the play triangle, rasterised once per size by
+    /// `util::app_icon_rgba` and drawn wherever the app shows its logo.
+    pub fn logo(ui: &egui::Ui, center: egui::Pos2, diameter: f32) {
+        let ppp = ui.ctx().pixels_per_point();
+        // The raster keeps two pixels of margin on each side of the disc.
+        let pixels = (diameter * ppp).round() as usize + 4;
+        let id = egui::Id::unique(("spotifast-logo", pixels));
+        let texture = ui
+            .ctx()
+            .data(|data| data.get_temp::<egui::TextureHandle>(id))
+            .unwrap_or_else(|| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [pixels, pixels],
+                    &crate::util::app_icon_rgba(pixels),
+                );
+                let texture =
+                    ui.ctx()
+                        .load_texture("spotifast-logo", image, egui::TextureOptions::LINEAR);
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(id, texture.clone()));
+                texture
+            });
+        let side = pixels as f32 / ppp;
+        let rect = egui::Rect::from_center_size(center, Vec2::splat(side));
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
         );
-        ui.add(egui::Label::new(galley).selectable(false).sense(sense))
-    } else {
+    }
+
+    pub fn circle_button(
+        ui: &mut egui::Ui,
+        icon: Icon,
+        diameter: f32,
+        fill: Color32,
+        fill_hover: Color32,
+        icon_color: Color32,
+        tooltip: &str,
+    ) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+        paint_circle_button(
+            ui, rect, response, icon, diameter, fill, fill_hover, icon_color, tooltip,
+        )
+    }
+
+    /// A [`circle_button`] in `cell`, as it is in a centred, justified child Ui
+    /// over the cell, without that Ui: it senses the whole cell, as `id`, and
+    /// paints at `diameter` in the middle.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "circle_button's own arguments and where to draw it"
+    )]
+    pub fn circle_button_in_cell(
+        ui: &egui::Ui,
+        id: egui::Id,
+        cell: Rect,
+        icon: Icon,
+        diameter: f32,
+        fill: Color32,
+        fill_hover: Color32,
+        icon_color: Color32,
+        tooltip: &str,
+    ) -> Response {
+        use egui::emath::GuiRounding as _;
+        let cell = cell.round_ui();
+        let rect = egui::Align2::CENTER_CENTER
+            .align_size_within_rect(Vec2::splat(diameter), cell)
+            .round_ui();
+        let response = ui.interact(cell, id, Sense::click());
+        paint_circle_button(
+            ui, rect, response, icon, diameter, fill, fill_hover, icon_color, tooltip,
+        )
+    }
+
+    /// Names and paints a circle button at `rect`, sensed by `response`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "circle_button's own arguments and where it landed"
+    )]
+    fn paint_circle_button(
+        ui: &egui::Ui,
+        rect: Rect,
+        response: Response,
+        icon: Icon,
+        diameter: f32,
+        fill: Color32,
+        fill_hover: Color32,
+        icon_color: Color32,
+        tooltip: &str,
+    ) -> Response {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip)
+        });
+        if ui.is_rect_visible(rect) {
+            let hovered = response.hovered();
+            let grow = if hovered { 1.05 } else { 1.0 };
+            let radius = diameter / 2.0 * grow;
+            let fill = if hovered { fill_hover } else { fill };
+            ui.painter().circle_filled(rect.center(), radius, fill);
+            let icon_size = diameter * 0.46;
+            let offset = play_glyph_offset(icon, icon_size);
+            let icon_rect =
+                egui::Rect::from_center_size(rect.center() + offset, Vec2::splat(icon_size));
+            icon.image(icon_color, icon_size).paint_at(ui, icon_rect);
+        }
+        focus_ring(ui, &response);
+        if tooltip.is_empty() {
+            response
+        } else {
+            response.on_hover_text(tooltip)
+        }
+    }
+
+    /// A disc the size of a [`circle_button`] whose icon is replaced by a
+    /// spinner: the pressed play button itself shows that Spotify is reacting.
+    ///
+    /// The arc fades in over [`crate::motion::ANIMATION_TIME`], so an answer that
+    /// comes in a frame or two leaves only a faint trace instead of a dark arc
+    /// flashing across the disc. It is gone the frame the button returns.
+    pub fn circle_spinner(
+        ui: &mut egui::Ui,
+        diameter: f32,
+        fill: Color32,
+        spin: Color32,
+        tooltip: &str,
+    ) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, ui.is_enabled(), tooltip)
+        });
+        let strength = spinner_strength(ui.ctx(), response.id.with("spinner-strength"));
+        if ui.is_rect_visible(rect) {
+            ui.painter()
+                .circle_filled(rect.center(), diameter / 2.0, fill);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            ));
+            spinner(&mut child, diameter * 0.55, spin.gamma_multiply(strength));
+        }
+        if tooltip.is_empty() {
+            response
+        } else {
+            response.on_hover_text(tooltip)
+        }
+    }
+
+    /// How strongly the spinner kept under `id` is drawn, from 0 on the frame it
+    /// first shows to 1 after [`crate::motion::ANIMATION_TIME`]. A spinner
+    /// missing for a frame starts over, so each wait fades in its own arc.
+    fn spinner_strength(ctx: &egui::Context, id: egui::Id) -> f32 {
+        let now = ctx.input(|input| input.time);
+        let frame = ctx.cumulative_frame_nr();
+        let started = ctx
+            .data(|data| data.get_temp::<(f64, u64)>(id))
+            .filter(|(_, seen)| frame.saturating_sub(*seen) <= 1)
+            .map_or(now, |(started, _)| started);
+        ctx.data_mut(|data| data.insert_temp(id, (started, frame)));
+        ((now - started) / f64::from(crate::motion::ANIMATION_TIME)).clamp(0.0, 1.0) as f32
+    }
+
+    /// A pill-shaped text button: filled for the primary action, outlined
+    /// otherwise (fastframe-ui's `Pill`).
+    pub fn pill_button(
+        ui: &mut egui::Ui,
+        _palette: &Palette,
+        label: &str,
+        primary: bool,
+    ) -> Response {
+        let role = if primary {
+            fastframe_ui::ButtonRole::Primary
+        } else {
+            fastframe_ui::ButtonRole::default()
+        };
         ui.add(
-            egui::Label::new(egui::RichText::new(text.clone()).font(font).color(color))
+            fastframe_ui::Button::new(label)
+                .role(role)
+                .size(fastframe_ui::Size::Medium)
+                .style(&fastframe_ui::button_styles::Pill),
+        )
+    }
+
+    /// A muted button with an icon and label, for row and header actions.
+    pub fn soft_button(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        icon: Option<Icon>,
+        label: &str,
+        active: bool,
+    ) -> Response {
+        let _ = palette;
+        let mut button = fastframe_ui::Button::new(label)
+            .selected(active)
+            .size(fastframe_ui::Size::Small)
+            .style(&crate::look::SOFT);
+        if let Some(icon) = icon {
+            button = button.icon(icon.image(Color32::WHITE, 15.0));
+        }
+        ui.add(button)
+    }
+
+    /// A [`soft_button`] whose icon turns into a cross on hover, allowing the
+    /// entry to be dismissed. The returned flag reports clicks on that cross.
+    pub fn soft_button_dismiss(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        icon: Icon,
+        label: &str,
+    ) -> (Response, bool) {
+        soft_button_inner(ui, palette, icon, label)
+    }
+
+    /// The width `soft_button` gives a button without an icon, for laying out
+    /// a row of them before drawing it.
+    pub fn soft_button_width(ui: &egui::Ui, label: &str) -> f32 {
+        let galley = crate::bidi::layout_line(ui.painter(), label, medium(13.0), Color32::WHITE);
+        galley.size().x + 24.0
+    }
+
+    /// fastframe-ui's buttons have no icon that turns into a dismiss cross
+    /// of its own, so this one is still drawn here.
+    fn soft_button_inner(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        icon: Icon,
+        label: &str,
+    ) -> (Response, bool) {
+        let icon = Some(icon);
+        let active = false;
+        let dismissible = true;
+        let font = medium(13.0);
+        let color = if active { palette.window } else { palette.text };
+        let galley = crate::bidi::layout_line(ui.painter(), label, font, color);
+        let icon_size = 15.0;
+        let icon_width = if icon.is_some() { icon_size + 6.0 } else { 0.0 };
+        let padding = Vec2::new(12.0, 7.0);
+        let size = Vec2::new(galley.size().x + icon_width, galley.size().y) + padding * 2.0;
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + padding.x + icon_size / 2.0, rect.center().y),
+            Vec2::splat(icon_size),
+        );
+        // Claimed after the button, so the cross sits on top and keeps its own click.
+        let dismiss = (dismissible && icon.is_some()).then(|| {
+            let dismiss = ui.interact(
+                icon_rect.expand(3.0),
+                response.id.with("dismiss"),
+                Sense::click(),
+            );
+            dismiss.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    format!("Remove {label}"),
+                )
+            });
+            dismiss
+        });
+        let dismissed = dismiss.as_ref().is_some_and(Response::clicked);
+        let over_dismiss = dismiss
+            .as_ref()
+            .is_some_and(|dismiss| dismiss.hovered() || dismiss.has_focus());
+        if ui.is_rect_visible(rect) {
+            let hovered = response.hovered() || over_dismiss;
+            let fill = if active {
+                palette.text
+            } else if hovered {
+                palette.surface_hover
+            } else {
+                palette.surface
+            };
+            ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+            let mut x = rect.left() + padding.x;
+            if let Some(icon) = icon {
+                let icon = if dismiss.is_some() && hovered {
+                    Icon::X
+                } else {
+                    icon
+                };
+                icon.image(color, icon_size).paint_at(ui, icon_rect);
+                x += icon_width;
+            }
+            let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(pos, galley, color);
+        }
+        focus_ring(ui, &response);
+        if let Some(dismiss) = dismiss {
+            focus_ring(ui, &dismiss);
+        }
+        (response, dismissed)
+    }
+
+    /// Asks for the next frame `interval` from now, for animations that mean to
+    /// run slower than the display. Since 0.37 egui keeps the whole delay
+    /// instead of taking one predicted frame off it.
+    pub fn repaint_after(ctx: &egui::Context, interval: std::time::Duration) {
+        ctx.request_repaint_after(interval);
+    }
+
+    /// Asks for a moving visualiser's next frame at `rate` frames a second, from
+    /// [`crate::power::visualiser_fps`]: 0 is the display's own rate, and `None`
+    /// asks for nothing, since nobody can see it.
+    pub fn visualiser_frame(ctx: &egui::Context, rate: Option<u32>) {
+        let Some(rate) = rate else {
+            return;
+        };
+        if rate == 0 {
+            // The display paces it, through the vsync swap or, on Wayland, the
+            // compositor's frame callback that eframe waits for.
+            ctx.request_repaint();
+            return;
+        }
+        let interval = 1.0 / f64::from(rate);
+        let id = egui::Id::unique("visualiser-frame-due");
+        let now = ctx.input(|input| input.time);
+        let pass = ctx.cumulative_pass_nr();
+        let (mut due, seen) = ctx
+            .data(|data| data.get_temp::<(f64, u64)>(id))
+            .unwrap_or((now, u64::MAX));
+        // Count each pass once, however many visualisers it draws.
+        if seen != pass {
+            due = next_beat(due, now, interval);
+        }
+        ctx.data_mut(|data| data.insert_temp(id, (due, pass)));
+        let wait = due - now;
+        if wait <= 0.0 {
+            ctx.request_repaint();
+        } else {
+            repaint_after(ctx, std::time::Duration::from_secs_f64(wait));
+        }
+    }
+
+    /// When the frame after one drawn at `now` is due, when this one was `due`.
+    ///
+    /// Frames are due on a fixed beat, each one interval after the last was due
+    /// rather than after it was drawn, so a rate the display does not divide
+    /// evenly (60 on a 144 Hz screen) still averages out to the rate asked for,
+    /// and a rate equal to the display's does not slip to every other refresh.
+    /// A frame up to a millisecond early counts as on time; one drawn before
+    /// that (something else asked for it) keeps the beat; and after a pause
+    /// the beat starts again from now rather than rushing to catch up.
+    pub(super) fn next_beat(due: f64, now: f64, interval: f64) -> f64 {
+        if now + 0.001 < due {
+            due
+        } else if now - due > interval {
+            now + interval
+        } else {
+            due + interval
+        }
+    }
+
+    /// An animated busy indicator: the look's spinner, which steps ten times a
+    /// second (`motion::STEPPED_FPS`, fastframe-ui's default for every
+    /// indicator without a value). It holds still in a background window and
+    /// under reduced motion, and asks for no frames there. It is `size` points
+    /// square, as callers lay out its room (fastframe-ui's own sides come in
+    /// only four sizes, 12, 14, 16 and 24 points), in the control size nearest
+    /// below it.
+    pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) -> Response {
+        let step = if size < 13.0 {
+            fastframe_ui::Size::XSmall
+        } else if size < 15.0 {
+            fastframe_ui::Size::Small
+        } else if size < 20.0 {
+            fastframe_ui::Size::Medium
+        } else {
+            fastframe_ui::Size::Large
+        };
+        ui.add(
+            fastframe_ui::Progress::new()
+                .color(color)
+                .size(step)
+                .width(size),
+        )
+    }
+
+    /// Truncated single-line text in a given font and colour.
+    pub fn text(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        font: egui::FontId,
+        color: Color32,
+    ) -> Response {
+        text_with_sense(ui, text, font, color, Sense::hover())
+    }
+
+    pub fn draggable_text(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        font: egui::FontId,
+        color: Color32,
+    ) -> Response {
+        text_with_sense(ui, text, font, color, Sense::click_and_drag())
+    }
+
+    fn text_with_sense(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        font: egui::FontId,
+        color: Color32,
+        sense: Sense,
+    ) -> Response {
+        let text = text.into();
+        if crate::bidi::is_rtl(&text) {
+            // Laid out here so a cut lands at the reading end, on the left.
+            let galley = crate::bidi::layout(
+                ui.painter(),
+                &text,
+                font,
+                color,
+                ui.available_width(),
+                1,
+                Some(crate::bidi::ELLIPSIS),
+            );
+            return ui.add(egui::Label::new(galley).selectable(false).sense(sense));
+        }
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).font(font).color(color))
                 .truncate()
                 .selectable(false)
                 .sense(sense),
         )
-    };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &text));
-    focus_ring(ui, &response);
-    if response.hovered() {
-        let rect = response.rect;
-        ui.painter()
-            .hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, color));
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
 
-pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
-    text(ui, label, bold(17.0), palette.text)
-}
+    /// Single-line text that acts like a link: underlines on hover, clickable.
+    pub fn link(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        font: egui::FontId,
+        color: Color32,
+    ) -> Response {
+        link_with_sense(ui, text, font, color, Sense::click())
+    }
 
-pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
-    text(ui, label, regular(13.0), palette.secondary)
-}
+    pub fn draggable_link(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        font: egui::FontId,
+        color: Color32,
+    ) -> Response {
+        link_with_sense(ui, text, font, color, Sense::click_and_drag())
+    }
+
+    fn link_with_sense(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        font: egui::FontId,
+        color: Color32,
+        sense: Sense,
+    ) -> Response {
+        let text = text.into();
+        let response = if crate::bidi::is_rtl(&text) {
+            let galley = crate::bidi::layout(
+                ui.painter(),
+                &text,
+                font,
+                color,
+                ui.available_width(),
+                1,
+                Some(crate::bidi::ELLIPSIS),
+            );
+            ui.add(egui::Label::new(galley).selectable(false).sense(sense))
+        } else {
+            ui.add(
+                egui::Label::new(egui::RichText::new(text.clone()).font(font).color(color))
+                    .truncate()
+                    .selectable(false)
+                    .sense(sense),
+            )
+        };
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &text));
+        focus_ring(ui, &response);
+        if response.hovered() {
+            let rect = response.rect;
+            ui.painter()
+                .hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, color));
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
+        text(ui, label, bold(17.0), palette.text)
+    }
+
+    pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
+        text(ui, label, regular(13.0), palette.secondary)
+    }
 }
 
 #[cfg(all(test, not(target_os = "android")))]
 pub(crate) mod tests {
-    use super::*;
     use super::desktop::next_beat;
+    use super::*;
 
     /// The play disc's hover follows the palette's text (#1426): the
     /// built-in dark theme's is white as it always was, a custom theme's
