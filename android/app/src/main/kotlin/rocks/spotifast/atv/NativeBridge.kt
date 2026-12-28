@@ -12,4 +12,18 @@ object NativeBridge {
     external fun nativeProbeHttpsTls(): String
     external fun nativeProbeLanAndMdns(): String
     external fun nativeProbeAudioOutput(): String
+
+    // Offline Demo Mode
+    external fun nativeStartDemo(withAudio: Boolean)
+    external fun nativeStopDemo()
+    external fun nativeToggleDemoPlay(): Boolean
+    external fun nativeSetDemoMuted(muted: Boolean)
+    external fun nativeNextDemoTrack(): String
+    external fun nativePrevDemoTrack(): String
+    external fun nativeGetDemoSnapshot(): String
+
+    // MilkDrop Preset Packs
+    external fun nativeListPresets(folder: String): String
+    external fun nativePresetPacksJson(): String
+    external fun nativeDownloadPresetPack(packIndex: Int, folder: String): String
 }

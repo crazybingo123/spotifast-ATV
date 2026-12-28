@@ -49,12 +49,112 @@ const CHANNEL_SUM: f32 = 2.0;
 /// Winamp's own scale on every magnitude.
 const SPEC_SCALE: f32 = 0.5;
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Frames kept in the lock-free stereo ring (~0.74 s at 44.1 kHz, power of 2).
+const STEREO_RING_FRAMES: usize = 32_768;
+const STEREO_RING_MASK: usize = STEREO_RING_FRAMES - 1;
+
+/// Lock-free single-producer, multi-reader stereo PCM ring backed by
+/// `AtomicU32` bit representations so the audio writer and the 60fps GL
+/// render thread never contend on a mutex or trigger data-race UB.
+pub struct StereoRing {
+    samples: Box<[AtomicU32]>,
+    write_frame: AtomicU64,
+}
+
+impl std::fmt::Debug for StereoRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StereoRing")
+            .field("frames", &STEREO_RING_FRAMES)
+            .field("write_frame", &self.write_frame.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Default for StereoRing {
+    fn default() -> Self {
+        let mut samples = Vec::with_capacity(STEREO_RING_FRAMES * 2);
+        samples.resize_with(STEREO_RING_FRAMES * 2, || AtomicU32::new(0));
+        Self {
+            samples: samples.into_boxed_slice(),
+            write_frame: AtomicU64::new(0),
+        }
+    }
+}
+
+impl StereoRing {
+    /// Returns the latest monotonic frame index written to the ring.
+    pub fn latest_cursor(&self) -> u64 {
+        self.write_frame.load(Ordering::Acquire)
+    }
+
+    /// Writes interleaved stereo `f64` frames (with `gain` applied) into the ring.
+    pub fn push_f64(&self, interleaved: &[f64], gain: f32) {
+        let mut w = self.write_frame.load(Ordering::Relaxed);
+        for frame in interleaved.as_chunks::<{ NUM_CHANNELS as usize }>().0 {
+            let slot = (w as usize & STEREO_RING_MASK) * 2;
+            let l = frame[0] as f32 * gain;
+            let r = frame[1] as f32 * gain;
+            self.samples[slot].store(l.to_bits(), Ordering::Relaxed);
+            self.samples[slot + 1].store(r.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        self.write_frame.store(w, Ordering::Release);
+    }
+
+    /// Writes interleaved stereo `f32` frames directly into the ring (used by Demo Mode synth).
+    pub fn push_f32(&self, interleaved: &[f32]) {
+        let mut w = self.write_frame.load(Ordering::Relaxed);
+        for frame in interleaved.as_chunks::<2>().0 {
+            let slot = (w as usize & STEREO_RING_MASK) * 2;
+            self.samples[slot].store(frame[0].to_bits(), Ordering::Relaxed);
+            self.samples[slot + 1].store(frame[1].to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        self.write_frame.store(w, Ordering::Release);
+    }
+
+    /// Copies up to `out.len()` stereo frames ending at least `lag_frames` behind
+    /// the newest written frame without allocating. Advances `cursor`.
+    ///
+    /// If `cursor` has fallen more than half a ring behind, it jumps forward so
+    /// the reader skips stale/overwritten audio cleanly.
+    pub fn drain_into(&self, cursor: &mut u64, lag_frames: usize, out: &mut [[f32; 2]]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let write = self.write_frame.load(Ordering::Acquire);
+        let available_end = write.saturating_sub(lag_frames as u64);
+        if *cursor >= available_end {
+            return 0;
+        }
+        let max_backlog = (STEREO_RING_FRAMES / 2) as u64;
+        if available_end - *cursor > max_backlog {
+            let keep = (out.len() as u64).min(max_backlog);
+            *cursor = available_end.saturating_sub(keep);
+        }
+        let count = (available_end - *cursor).min(out.len() as u64) as usize;
+        for (i, dst) in out[..count].iter_mut().enumerate() {
+            let frame_idx = (*cursor).wrapping_add(i as u64) as usize & STEREO_RING_MASK;
+            let slot = frame_idx * 2;
+            let l = f32::from_bits(self.samples[slot].load(Ordering::Relaxed));
+            let r = f32::from_bits(self.samples[slot + 1].load(Ordering::Relaxed));
+            *dst = [l, r];
+        }
+        *cursor = (*cursor).wrapping_add(count as u64);
+        count
+    }
+}
+
 /// The last half second of sound, shared between the player's thread and
 /// the visualiser. The mono mix stays in this process for the skin's
-/// analyser; the stereo sound goes to a shared-memory ring for the MilkDrop
-/// child process, when one is running.
+/// analyser; the stereo sound goes to a lock-free ring (for in-process
+/// visualisers like Android TV MilkDrop) and, on desktop, to a shared-memory
+/// ring for the MilkDrop child process.
 pub struct AudioTap {
     samples: Mutex<VecDeque<f32>>,
+    stereo: StereoRing,
     /// The ring the MilkDrop child reads, attached while its window is open.
     #[cfg(feature = "milkdrop")]
     shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
@@ -74,6 +174,7 @@ impl Default for AudioTap {
     fn default() -> Self {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(KEPT)),
+            stereo: StereoRing::default(),
             #[cfg(feature = "milkdrop")]
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
@@ -85,6 +186,38 @@ impl Default for AudioTap {
 impl AudioTap {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Returns the lock-free in-process stereo ring cursor at the newest frame.
+    pub fn latest_stereo_cursor(&self) -> u64 {
+        self.stereo.latest_cursor()
+    }
+
+    /// Drains stereo PCM frames into `out` ending at least `lag_frames` behind
+    /// the newest written sample, with zero allocation.
+    pub fn drain_stereo_into(
+        &self,
+        cursor: &mut u64,
+        lag_frames: usize,
+        out: &mut [[f32; 2]],
+    ) -> usize {
+        self.stereo.drain_into(cursor, lag_frames, out)
+    }
+
+    /// Pushes interleaved stereo `f32` samples directly into both the mono
+    /// analyser buffer and the lock-free stereo ring (used by Demo Mode synth).
+    pub fn push_stereo_f32(&self, interleaved: &[f32]) {
+        {
+            let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+            for frame in interleaved.as_chunks::<2>().0 {
+                let mono = (frame[0] + frame[1]) * 0.5;
+                if samples.len() == KEPT {
+                    samples.pop_front();
+                }
+                samples.push_back(mono);
+            }
+        }
+        self.stereo.push_f32(interleaved);
     }
 
     /// Connects the tap to MilkDrop's shared-memory ring. `None` detaches it.
@@ -99,12 +232,13 @@ impl AudioTap {
         *self.pane_shm.lock().unwrap_or_else(|p| p.into_inner()) = ring;
     }
 
-    /// Adds scaled stereo samples to the mono analyser buffer and, when
-    /// attached, MilkDrop's stereo shared-memory rings.
+    /// Adds scaled stereo samples to the mono analyser buffer, the lock-free
+    /// in-process stereo ring, and (when attached) MilkDrop's shared-memory rings.
     pub fn push(&self, interleaved: &[f64], gain: f32) {
         let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
         record_mono(&mut samples, interleaved, gain);
         drop(samples);
+        self.stereo.push_f64(interleaved, gain);
         #[cfg(feature = "milkdrop")]
         {
             let rings = [
@@ -163,6 +297,24 @@ impl AudioTap {
             *slot = *sample;
         }
         out
+    }
+
+    /// Copies the `out.len()` samples ending `lag` samples before the newest
+    /// into `out` without allocating, filling leading slots with silence when
+    /// fewer samples are buffered.
+    pub fn sample_mono_into(&self, lag: usize, out: &mut [f32]) {
+        out.fill(0.0);
+        if out.is_empty() {
+            return;
+        }
+        let samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let end = samples.len().saturating_sub(lag);
+        let start = end.saturating_sub(out.len());
+        let taken = end - start;
+        let offset = out.len() - taken;
+        for (slot, sample) in out[offset..].iter_mut().zip(samples.range(start..end)) {
+            *slot = *sample;
+        }
     }
 
     pub fn clear(&self) {
@@ -1099,5 +1251,50 @@ mod tests {
             assert!(analyser.peaks()[band] >= levels[band]);
         }
         assert!(analyser.peaks()[band] < top - 0.2);
+    }
+
+    #[test]
+    fn stereo_ring_respects_lag_and_advances_cursor() {
+        let ring = StereoRing::default();
+        let data: Vec<f32> = (0..10).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        ring.push_f32(&data);
+
+        let mut cursor = 0;
+        let mut out = [[0.0f32; 2]; 16];
+        let n = ring.drain_into(&mut cursor, 4, &mut out);
+        assert_eq!(n, 6);
+        assert_eq!(cursor, 6);
+        assert_eq!(out[0], [0.0, 0.0]);
+        assert_eq!(out[5], [5.0, -5.0]);
+
+        // Draining again with the same lag returns nothing until more frames arrive.
+        assert_eq!(ring.drain_into(&mut cursor, 4, &mut out), 0);
+    }
+
+    #[test]
+    fn stereo_ring_wraps_and_skips_stale_cursor() {
+        let ring = StereoRing::default();
+        let chunk: Vec<f32> = (0..256).flat_map(|i| [i as f32, i as f32 + 0.5]).collect();
+        // Push more than a full ring so the beginning is overwritten.
+        let batches = (STEREO_RING_FRAMES / 256) + 20;
+        for _ in 0..batches {
+            ring.push_f32(&chunk);
+        }
+
+        let mut cursor = 0;
+        let mut out = [[0.0f32; 2]; 128];
+        let n = ring.drain_into(&mut cursor, 0, &mut out);
+        assert_eq!(n, 128);
+        assert_eq!(cursor, ring.latest_cursor());
+        assert_eq!(out[127], [255.0, 255.5]);
+    }
+
+    #[test]
+    fn sample_mono_into_zero_pads_leading_samples() {
+        let tap = AudioTap::new();
+        tap.push_stereo_f32(&[0.25, 0.75, -0.5, 1.0]);
+        let mut out = [99.0f32; 5];
+        tap.sample_mono_into(0, &mut out);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.5, 0.25]);
     }
 }

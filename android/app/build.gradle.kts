@@ -12,11 +12,27 @@ android {
         applicationId = "rocks.spotifast.atv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.19.0-m0"
+        versionCode = 2
+        versionName = "0.19.0-m1a"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_PLATFORM=android-28"
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 
