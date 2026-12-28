@@ -514,9 +514,47 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeDispatchComma
                 "submit_redirect" => ActorCommand::SubmitRedirect { url: arg_val },
                 "demo_mode" => ActorCommand::SetDemoMode(arg_val == "true"),
                 "set_palette" => ActorCommand::SetPalette(arg_val),
+                "eq_preset" => ActorCommand::SetEqPreset(arg_val),
+                "eq_toggle" => ActorCommand::ToggleEq,
+                "eq_reset" => ActorCommand::ResetEq,
+                "eq_band" => {
+                    let Some((idx_s, db_s)) = arg_val.split_once(':') else {
+                        return Ok(false);
+                    };
+                    let (Ok(band), Ok(db)) = (idx_s.parse::<usize>(), db_s.parse::<f32>()) else {
+                        return Ok(false);
+                    };
+                    ActorCommand::SetEqBand { band, db }
+                }
                 _ => return Ok(false),
             };
             Ok(dispatch(cmd).is_ok())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeSampleVisualizer(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    out_bars: jni::objects::JFloatArray,
+    out_scope: jni::objects::JFloatArray,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jboolean> {
+            let mut bars = [0.0f32; 32];
+            let mut scope = [0.0f32; 128];
+            let bar_len = env.get_array_length(&out_bars).unwrap_or(0).clamp(0, 32) as usize;
+            let scope_len = env.get_array_length(&out_scope).unwrap_or(0).clamp(0, 128) as usize;
+            let active =
+                crate::pcm_cabi::sample_visualizer(&mut bars[..bar_len], &mut scope[..scope_len]);
+            if bar_len > 0 {
+                let _ = env.set_float_array_region(&out_bars, 0, &bars[..bar_len]);
+            }
+            if scope_len > 0 {
+                let _ = env.set_float_array_region(&out_scope, 0, &scope[..scope_len]);
+            }
+            Ok(active)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

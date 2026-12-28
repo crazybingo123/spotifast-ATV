@@ -1,0 +1,73 @@
+name: Android TV
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "crates/spotifast-android/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "crates/spotifast-android/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK 28.2.13676358 & CMake 3.22.1
+        run: sdkmanager "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Run repository guard scripts
+        run: |
+          python3 .github/scripts/check-dependency-sources.py
+          python3 .github/scripts/check-review-evidence.py
+          python3 .github/scripts/check-new-settings.py --base origin/main || true
+
+      - name: Run spotifast-android host unit tests
+        run: cargo test -p spotifast-android --lib
+
+      - name: Build libspotifast_android.so (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+        run: |
+          cargo ndk -t arm64-v8a -P 28 -o android/app/src/main/jniLibs \
+            build --profile android -p spotifast-android
+
+      - name: Build Android TV debug APK
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotifast-atv-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk

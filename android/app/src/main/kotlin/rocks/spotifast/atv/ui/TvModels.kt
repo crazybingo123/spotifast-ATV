@@ -38,6 +38,20 @@ data class TvDevice(
     val active: Boolean,
 )
 
+data class TvFriend(
+    val name: String,
+    val track: String,
+    val artist: String,
+    val context: String,
+)
+
+data class TvEqState(
+    val enabled: Boolean = true,
+    val preset: String = "Flat",
+    val preampDb: Float = 0f,
+    val bandsDb: List<Float> = List(10) { 0f },
+)
+
 data class TvThemePalette(
     val name: String,
     val bg: Color,
@@ -46,6 +60,48 @@ data class TvThemePalette(
     val text: Color,
     val muted: Color,
 )
+
+data class TvSettingsState(
+    val milkdropIdleAutoEnter: Boolean = false,
+    val milkdropIdleSeconds: Int = 20,
+    val milkdropRenderScale: String = "p1080",
+    val milkdropFpsCap: Int = 60,
+    val milkdropAutoSkipSlowPresets: Boolean = true,
+    val milkdropSlowPresets: List<String> = emptyList(),
+    val visualizerAudioOffsetMs: Int = 0,
+    val localFilesPath: String? = null,
+) {
+    fun toJsonString(): String = JSONObject().apply {
+        put("milkdrop_idle_auto_enter", milkdropIdleAutoEnter)
+        put("milkdrop_idle_seconds", milkdropIdleSeconds)
+        put("milkdrop_render_scale", milkdropRenderScale)
+        put("milkdrop_fps_cap", milkdropFpsCap)
+        put("milkdrop_auto_skip_slow_presets", milkdropAutoSkipSlowPresets)
+        put("milkdrop_slow_presets", JSONArray(milkdropSlowPresets))
+        put("visualizer_audio_offset_ms", visualizerAudioOffsetMs)
+        if (localFilesPath != null) put("local_files_path", localFilesPath)
+    }.toString()
+}
+
+fun parseTvSettings(raw: String): TvSettingsState = try {
+    val o = JSONObject(raw)
+    val slowArr = o.optJSONArray("milkdrop_slow_presets")
+    val slow = if (slowArr != null) {
+        (0 until slowArr.length()).mapNotNull { slowArr.optString(it).takeIf(String::isNotBlank) }
+    } else emptyList()
+    TvSettingsState(
+        milkdropIdleAutoEnter = o.optBoolean("milkdrop_idle_auto_enter", false),
+        milkdropIdleSeconds = o.optInt("milkdrop_idle_seconds", 20),
+        milkdropRenderScale = o.optString("milkdrop_render_scale", "p1080"),
+        milkdropFpsCap = o.optInt("milkdrop_fps_cap", 60),
+        milkdropAutoSkipSlowPresets = o.optBoolean("milkdrop_auto_skip_slow_presets", true),
+        milkdropSlowPresets = slow,
+        visualizerAudioOffsetMs = o.optInt("visualizer_audio_offset_ms", 0),
+        localFilesPath = o.optString("local_files_path").takeIf { it.isNotBlank() && it != "null" },
+    )
+} catch (_: Throwable) {
+    TvSettingsState()
+}
 
 data class TvSnapshot(
     val signedIn: Boolean = false,
@@ -66,6 +122,8 @@ data class TvSnapshot(
     val queue: List<TvTrack> = emptyList(),
     val lyrics: List<TvLyricLine> = emptyList(),
     val devices: List<TvDevice> = emptyList(),
+    val friends: List<TvFriend> = emptyList(),
+    val eq: TvEqState = TvEqState(),
     val theme: TvThemePalette = TvThemePalette(
         name = "Spotify Dark",
         bg = Color(0xFF121214),
@@ -116,44 +174,30 @@ fun parseTvSnapshot(raw: String): TvSnapshot = try {
             text = parseColorHex(themeObj.optString("text"), Color(0xFFF5F5F7)),
             muted = parseColorHex(themeObj.optString("muted"), Color(0xFFA0A0AC)),
         )
-    } else {
-        TvSnapshot().theme
-    }
+    } else TvSnapshot().theme
 
     val shelvesArr = o.optJSONArray("home_shelves")
     val shelves = if (shelvesArr != null) {
         (0 until shelvesArr.length()).mapNotNull { idx ->
             shelvesArr.optJSONObject(idx)?.let { s ->
-                TvShelf(
-                    title = s.optString("title"),
-                    items = parseCards(s.optJSONArray("items")),
-                )
+                TvShelf(title = s.optString("title"), items = parseCards(s.optJSONArray("items")))
             }
         }
-    } else {
-        emptyList()
-    }
+    } else emptyList()
 
     val queueArr = o.optJSONArray("queue")
     val queue = if (queueArr != null) {
         (0 until queueArr.length()).mapNotNull { queueArr.optJSONObject(it)?.let(::parseTrack) }
-    } else {
-        emptyList()
-    }
+    } else emptyList()
 
     val lyricsArr = o.optJSONArray("lyrics")
     val lyrics = if (lyricsArr != null) {
         (0 until lyricsArr.length()).mapNotNull { idx ->
             lyricsArr.optJSONObject(idx)?.let { l ->
-                TvLyricLine(
-                    timeMs = l.optLong("time_ms", 0L),
-                    text = l.optString("text"),
-                )
+                TvLyricLine(timeMs = l.optLong("time_ms", 0L), text = l.optString("text"))
             }
         }
-    } else {
-        emptyList()
-    }
+    } else emptyList()
 
     val devArr = o.optJSONArray("devices")
     val devices = if (devArr != null) {
@@ -167,9 +211,35 @@ fun parseTvSnapshot(raw: String): TvSnapshot = try {
                 )
             }
         }
-    } else {
-        emptyList()
-    }
+    } else emptyList()
+
+    val friendsArr = o.optJSONArray("friends")
+    val friends = if (friendsArr != null) {
+        (0 until friendsArr.length()).mapNotNull { idx ->
+            friendsArr.optJSONObject(idx)?.let { f ->
+                TvFriend(
+                    name = f.optString("name"),
+                    track = f.optString("track"),
+                    artist = f.optString("artist"),
+                    context = f.optString("context"),
+                )
+            }
+        }
+    } else emptyList()
+
+    val eqObj = o.optJSONObject("eq")
+    val eq = if (eqObj != null) {
+        val bandsArr = eqObj.optJSONArray("bands_db")
+        val bands = if (bandsArr != null && bandsArr.length() == 10) {
+            (0 until 10).map { bandsArr.optDouble(it, 0.0).toFloat() }
+        } else List(10) { 0f }
+        TvEqState(
+            enabled = eqObj.optBoolean("enabled", true),
+            preset = eqObj.optString("preset", "Flat"),
+            preampDb = eqObj.optDouble("preamp_db", 0.0).toFloat(),
+            bandsDb = bands,
+        )
+    } else TvEqState()
 
     TvSnapshot(
         signedIn = o.optBoolean("signed_in", false),
@@ -190,6 +260,8 @@ fun parseTvSnapshot(raw: String): TvSnapshot = try {
         queue = queue,
         lyrics = lyrics,
         devices = devices,
+        friends = friends,
+        eq = eq,
         theme = theme,
     )
 } catch (_: Throwable) {

@@ -65,10 +65,14 @@ enum class TvRoute(val label: String) {
     LIBRARY("Library"),
     NOW_PLAYING("Now Playing"),
     LYRICS("Lyrics"),
+    EQUALIZER("Equalizer"),
     DEVICES("Devices"),
+    FRIENDS("Friends"),
     SETTINGS("Settings"),
     MILKDROP("MilkDrop"),
 }
+
+private val EQ_FREQS = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
 
 @Composable
 fun SpotifastTvApp(
@@ -76,12 +80,17 @@ fun SpotifastTvApp(
     onFindLanIp: () -> String?,
 ) {
     var snapshot by remember { mutableStateOf(parseTvSnapshot(NativeBridge.nativeGetSnapshotJson())) }
+    var tvSettings by remember {
+        mutableStateOf(parseTvSettings(NativeBridge.nativeLoadTvSettings(filesDir.absolutePath)))
+    }
     var route by remember { mutableStateOf(TvRoute.HOME) }
     var presets by remember { mutableStateOf<List<String>>(emptyList()) }
     var presetIndex by remember { mutableStateOf(0) }
     var companionInfo by remember { mutableStateOf<String?>(null) }
 
     val presetsDir = remember(filesDir) { File(filesDir, "milkdrop").apply { mkdirs() } }
+    val context = LocalContext.current
+    val volumes = remember(context) { listStorageVolumes(context) }
 
     fun refreshSnapshot() {
         snapshot = parseTvSnapshot(NativeBridge.nativeGetSnapshotJson())
@@ -90,6 +99,11 @@ fun SpotifastTvApp(
     fun send(cmd: String, arg: String = "") {
         NativeBridge.nativeDispatchCommand(cmd, arg)
         refreshSnapshot()
+    }
+
+    fun updateTvSettings(next: TvSettingsState) {
+        tvSettings = next
+        NativeBridge.nativeSaveTvSettings(filesDir.absolutePath, next.toJsonString())
     }
 
     fun refreshPresets() {
@@ -106,7 +120,6 @@ fun SpotifastTvApp(
         }
     }
 
-    val context = LocalContext.current
     val activity = context as? Activity
     DisposableEffect(route, snapshot.isPlaying) {
         if (route == TvRoute.MILKDROP && snapshot.isPlaying) {
@@ -120,10 +133,17 @@ fun SpotifastTvApp(
     val palette = snapshot.theme
 
     if (route == TvRoute.MILKDROP) {
+        val (rw, rh) = when (tvSettings.milkdropRenderScale) {
+            "p720" -> 1280 to 720
+            else -> 1920 to 1080
+        }
         MilkDropFullScreen(
             snapshot = snapshot,
             presets = presets,
             presetIndex = presetIndex,
+            renderWidth = rw,
+            renderHeight = rh,
+            targetFps = tvSettings.milkdropFpsCap,
             onStepPreset = { delta ->
                 if (presets.isNotEmpty()) {
                     presetIndex = (presetIndex + delta + presets.size) % presets.size
@@ -137,28 +157,26 @@ fun SpotifastTvApp(
         return
     }
 
-    // Standard 10-foot Spotify Android TV shell with 5% overscan-safe margins.
     Row(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.bg)
             .padding(horizontal = 36.dp, vertical = 24.dp),
     ) {
-        // Left Navigation Rail
         Column(
             modifier = Modifier
                 .width(196.dp)
                 .fillMaxHeight()
                 .background(palette.surface, RoundedCornerShape(16.dp))
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Text(
                 text = "Spotifast TV",
                 color = palette.accent,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(bottom = 12.dp),
+                modifier = Modifier.padding(bottom = 8.dp),
             )
             TvRoute.entries.forEach { dest ->
                 TvNavItem(
@@ -191,7 +209,6 @@ fun SpotifastTvApp(
 
         Spacer(modifier = Modifier.width(24.dp))
 
-        // Main Content Pane
         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
             when (route) {
                 TvRoute.HOME -> HomeScreen(snapshot) { uri ->
@@ -222,12 +239,27 @@ fun SpotifastTvApp(
                     onOpenDevices = { route = TvRoute.DEVICES },
                 )
                 TvRoute.LYRICS -> LyricsScreen(snapshot)
+                TvRoute.EQUALIZER -> EqualizerScreen(
+                    snapshot = snapshot,
+                    onToggle = { send("eq_toggle") },
+                    onPreset = { p -> send("eq_preset", p) },
+                    onReset = { send("eq_reset") },
+                    onStepBand = { band, delta ->
+                        val cur = snapshot.eq.bandsDb.getOrElse(band) { 0f }
+                        val next = (cur + delta).coerceIn(-12f, 12f)
+                        send("eq_band", "$band:$next")
+                    },
+                )
                 TvRoute.DEVICES -> DevicesScreen(snapshot) { id -> send("select_device", id) }
+                TvRoute.FRIENDS -> FriendsScreen(snapshot)
                 TvRoute.SETTINGS -> SettingsScreen(
                     snapshot = snapshot,
+                    tvSettings = tvSettings,
+                    volumes = volumes,
                     presetCount = presets.size,
                     companionInfo = companionInfo,
                     onSelectPalette = { name -> send("set_palette", name) },
+                    onUpdateTvSettings = ::updateTvSettings,
                     onStartCompanion = {
                         val ip = onFindLanIp() ?: "127.0.0.1"
                         val raw = NativeBridge.nativeStartCompanion(ip, filesDir.absolutePath)
@@ -284,12 +316,12 @@ private fun TvNavItem(
                 indication = null,
                 onClick = onClick,
             )
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Text(
             text = label,
             color = if (selected || focused) textColor else mutedColor,
-            fontSize = 15.sp,
+            fontSize = 14.sp,
             fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
@@ -326,21 +358,8 @@ private fun TvCardTile(
                 .background(card.artColor),
         )
         Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = card.title,
-            color = palette.text,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = card.subtitle,
-            color = palette.muted,
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Text(card.title, color = palette.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(card.subtitle, color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -365,14 +384,9 @@ private fun TvButton(
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 18.dp, vertical = 9.dp),
     ) {
-        Text(
-            text = label,
-            color = if (primary) Color.Black else palette.text,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
+        Text(label, color = if (primary) Color.Black else palette.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -390,12 +404,7 @@ private fun HomeScreen(snapshot: TvSnapshot, onPlayUri: (String) -> Unit) {
         }
         items(snapshot.homeShelves) { shelf ->
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = shelf.title,
-                    color = palette.text,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Text(shelf.title, color = palette.text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
@@ -470,34 +479,35 @@ private fun NowPlayingScreen(
         (snapshot.anchorPositionMs.toFloat() / track.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(176.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(palette.surface),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(180.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(palette.accent.copy(alpha = 0.35f)),
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = track?.title ?: "Nothing playing",
-                    color = palette.text,
-                    fontSize = 30.sp,
-                    fontWeight = FontWeight.Bold,
+            VisualizerBackdrop(accent = palette.accent, modifier = Modifier.fillMaxSize())
+            Row(
+                modifier = Modifier.fillMaxSize().padding(20.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(120.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.accent.copy(alpha = 0.45f)),
                 )
-                Text(
-                    text = "${track?.artist ?: ""} • ${track?.album ?: ""}",
-                    color = palette.muted,
-                    fontSize = 16.sp,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvButton("Full-Screen MilkDrop", palette, primary = true, onClick = onOpenMilkDrop)
-                    TvButton("Lyrics", palette, onClick = onOpenLyrics)
-                    TvButton(snapshot.activeDevice, palette, onClick = onOpenDevices)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(track?.title ?: "Nothing playing", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                    Text("${track?.artist ?: ""} • ${track?.album ?: ""}", color = palette.muted, fontSize = 15.sp)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvButton("Full-Screen MilkDrop", palette, primary = true, onClick = onOpenMilkDrop)
+                        TvButton("Lyrics", palette, onClick = onOpenLyrics)
+                        TvButton(snapshot.activeDevice, palette, onClick = onOpenDevices)
+                    }
                 }
             }
         }
@@ -515,7 +525,7 @@ private fun NowPlayingScreen(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TvButton(if (snapshot.shuffle) "Shuffle: On" else "Shuffle", palette, onClick = onShuffle)
             TvButton("Prev", palette, onClick = onPrev)
             TvButton(if (snapshot.isPlaying) "Pause" else "Play", palette, primary = true, onClick = onPlayPause)
@@ -546,9 +556,7 @@ private fun LyricsScreen(snapshot: TvSnapshot) {
     val palette = snapshot.theme
     val activeIdx = snapshot.lyrics.indexOfLast { it.timeMs <= snapshot.anchorPositionMs }.coerceAtLeast(0)
     LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item {
-            Text("Lyrics", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        }
+        item { Text("Lyrics", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold) }
         items(snapshot.lyrics.size) { i ->
             val line = snapshot.lyrics[i]
             val active = i == activeIdx
@@ -558,6 +566,48 @@ private fun LyricsScreen(snapshot: TvSnapshot) {
                 fontSize = if (active) 26.sp else 20.sp,
                 fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
             )
+        }
+    }
+}
+
+@Composable
+private fun EqualizerScreen(
+    snapshot: TvSnapshot,
+    onToggle: () -> Unit,
+    onPreset: (String) -> Unit,
+    onReset: () -> Unit,
+    onStepBand: (Int, Float) -> Unit,
+) {
+    val palette = snapshot.theme
+    val eq = snapshot.eq
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("10-Band Equalizer", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TvButton(if (eq.enabled) "EQ: On" else "EQ: Off", palette, primary = eq.enabled, onClick = onToggle)
+            TvButton("Reset", palette, onClick = onReset)
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(listOf("Flat", "Bass Boost", "Rock", "Electronic", "Vocal", "Late Night")) { name ->
+                TvButton(name, palette, primary = eq.preset == name) { onPreset(name) }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            EQ_FREQS.forEachIndexed { idx, hz ->
+                val db = eq.bandsDb.getOrElse(idx) { 0f }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    TvButton("+", palette) { onStepBand(idx, 1.5f) }
+                    Text("${db.toInt()}dB", color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    TvButton("-", palette) { onStepBand(idx, -1.5f) }
+                    Text("${hz}Hz", color = palette.muted, fontSize = 11.sp)
+                }
+            }
         }
     }
 }
@@ -579,44 +629,126 @@ private fun DevicesScreen(snapshot: TvSnapshot, onSelect: (String) -> Unit) {
 }
 
 @Composable
+private fun FriendsScreen(snapshot: TvSnapshot) {
+    val palette = snapshot.theme
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("Listening Activity", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        if (snapshot.friends.isEmpty()) {
+            Text("Sign in via LAN Companion to view friend activity.", color = palette.muted, fontSize = 15.sp)
+        } else {
+            snapshot.friends.forEach { f ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface, RoundedCornerShape(12.dp))
+                        .padding(16.dp),
+                ) {
+                    Text(f.name, color = palette.accent, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text("${f.track} — ${f.artist}", color = palette.text, fontSize = 16.sp)
+                    Text(f.context, color = palette.muted, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsScreen(
     snapshot: TvSnapshot,
+    tvSettings: TvSettingsState,
+    volumes: List<LocalVolume>,
     presetCount: Int,
     companionInfo: String?,
     onSelectPalette: (String) -> Unit,
+    onUpdateTvSettings: (TvSettingsState) -> Unit,
     onStartCompanion: () -> Unit,
     onStopCompanion: () -> Unit,
     onRefreshPresets: () -> Unit,
 ) {
     val palette = snapshot.theme
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("Settings", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Text(snapshot.authStatus, color = palette.muted, fontSize = 14.sp)
-
-        Text("Theme Palette", color = palette.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf("Spotify Dark", "Midnight", "Ember", "Violet").forEach { name ->
-                TvButton(name, palette, primary = palette.name == name) { onSelectPalette(name) }
+    val idleChoices = listOf(15, 20, 30, 60, 120)
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Text("Settings", color = palette.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Text(snapshot.authStatus, color = palette.muted, fontSize = 13.sp)
+        }
+        item {
+            Text("Theme Palette", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf("Spotify Dark", "Midnight", "Ember", "Violet").forEach { name ->
+                    TvButton(name, palette, primary = palette.name == name) { onSelectPalette(name) }
+                }
             }
         }
-
-        Text("MilkDrop Presets: $presetCount installed", color = palette.text, fontSize = 16.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvButton("Refresh Presets", palette, onClick = onRefreshPresets)
-            TvButton("Start LAN Companion (8990)", palette, primary = true, onClick = onStartCompanion)
-            if (companionInfo != null) {
-                TvButton("Stop Companion", palette, onClick = onStopCompanion)
+        item {
+            Text("MilkDrop & Display ($presetCount presets)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton(
+                    label = "Idle Auto-Enter: ${if (tvSettings.milkdropIdleAutoEnter) "On" else "Off"}",
+                    palette = palette,
+                    primary = tvSettings.milkdropIdleAutoEnter,
+                ) {
+                    onUpdateTvSettings(tvSettings.copy(milkdropIdleAutoEnter = !tvSettings.milkdropIdleAutoEnter))
+                }
+                TvButton("Delay: ${tvSettings.milkdropIdleSeconds}s", palette) {
+                    val idx = idleChoices.indexOf(tvSettings.milkdropIdleSeconds).coerceAtLeast(0)
+                    onUpdateTvSettings(tvSettings.copy(milkdropIdleSeconds = idleChoices[(idx + 1) % idleChoices.size]))
+                }
+                TvButton("Scale: ${tvSettings.milkdropRenderScale.uppercase()}", palette) {
+                    val next = if (tvSettings.milkdropRenderScale == "p1080") "p720" else "p1080"
+                    onUpdateTvSettings(tvSettings.copy(milkdropRenderScale = next))
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton("Sync -10ms", palette) {
+                    onUpdateTvSettings(tvSettings.copy(visualizerAudioOffsetMs = (tvSettings.visualizerAudioOffsetMs - 10).coerceIn(-300, 300)))
+                }
+                TvButton("Offset: ${tvSettings.visualizerAudioOffsetMs}ms", palette) {
+                    onUpdateTvSettings(tvSettings.copy(visualizerAudioOffsetMs = 0))
+                }
+                TvButton("Sync +10ms", palette) {
+                    onUpdateTvSettings(tvSettings.copy(visualizerAudioOffsetMs = (tvSettings.visualizerAudioOffsetMs + 10).coerceIn(-300, 300)))
+                }
+                TvButton("Refresh Presets", palette, onClick = onRefreshPresets)
             }
         }
-        companionInfo?.let { info ->
-            Text(
-                text = info,
-                color = palette.accent,
-                fontSize = 14.sp,
-                modifier = Modifier
-                    .background(palette.surface, RoundedCornerShape(10.dp))
-                    .padding(14.dp),
-            )
+        item {
+            Text("Local Files Storage", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(tvSettings.localFilesPath ?: "None selected", color = palette.muted, fontSize = 12.sp)
+            Spacer(modifier = Modifier.height(6.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(volumes) { vol ->
+                    TvButton(
+                        label = vol.label,
+                        palette = palette,
+                        primary = tvSettings.localFilesPath == vol.path,
+                    ) {
+                        onUpdateTvSettings(tvSettings.copy(localFilesPath = vol.path))
+                    }
+                }
+            }
+        }
+        item {
+            Text("LAN Phone Companion (Port 8990)", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton("Start Companion", palette, primary = true, onClick = onStartCompanion)
+                if (companionInfo != null) {
+                    TvButton("Stop Companion", palette, onClick = onStopCompanion)
+                }
+            }
+            companionInfo?.let { info ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = info,
+                    color = palette.accent,
+                    fontSize = 14.sp,
+                    modifier = Modifier.background(palette.surface, RoundedCornerShape(10.dp)).padding(14.dp),
+                )
+            }
         }
     }
 }
@@ -626,6 +758,9 @@ private fun MilkDropFullScreen(
     snapshot: TvSnapshot,
     presets: List<String>,
     presetIndex: Int,
+    renderWidth: Int,
+    renderHeight: Int,
+    targetFps: Int,
     onStepPreset: (Int) -> Unit,
     onPlayPause: () -> Unit,
     onNextTrack: () -> Unit,
@@ -644,14 +779,12 @@ private fun MilkDropFullScreen(
             hudVisible = false
         }
     }
-
     LaunchedEffect(pillText) {
         if (pillText != null) {
             delay(3000)
             pillText = null
         }
     }
-
     LaunchedEffect(presetIndex, presets) {
         val path = presets.getOrNull(presetIndex)
         if (path != null) {
@@ -668,18 +801,9 @@ private fun MilkDropFullScreen(
             .onPreviewKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (ev.key) {
-                    Key.DirectionCenter, Key.Enter -> {
-                        hudVisible = !hudVisible
-                        true
-                    }
-                    Key.DirectionRight -> {
-                        onStepPreset(1)
-                        true
-                    }
-                    Key.DirectionLeft -> {
-                        onStepPreset(-1)
-                        true
-                    }
+                    Key.DirectionCenter, Key.Enter -> { hudVisible = !hudVisible; true }
+                    Key.DirectionRight -> { onStepPreset(1); true }
+                    Key.DirectionLeft -> { onStepPreset(-1); true }
                     Key.DirectionUp -> {
                         lyricsOverlay = !lyricsOverlay
                         pillText = if (lyricsOverlay) "Lyrics overlay on" else "Lyrics overlay off"
@@ -691,20 +815,9 @@ private fun MilkDropFullScreen(
                         pillText = if (presetLocked) "Preset locked" else "Preset unlocked"
                         true
                     }
-                    Key.MediaPlayPause -> {
-                        onPlayPause()
-                        true
-                    }
-                    Key.MediaNext -> {
-                        onNextTrack()
-                        hudVisible = true
-                        true
-                    }
-                    Key.MediaPrevious -> {
-                        onPrevTrack()
-                        hudVisible = true
-                        true
-                    }
+                    Key.MediaPlayPause -> { onPlayPause(); true }
+                    Key.MediaNext -> { onNextTrack(); hudVisible = true; true }
+                    Key.MediaPrevious -> { onPrevTrack(); hudVisible = true; true }
                     Key.Back -> {
                         when {
                             lyricsOverlay -> lyricsOverlay = false
@@ -721,9 +834,9 @@ private fun MilkDropFullScreen(
             factory = { ctx ->
                 MilkDropSurfaceView(
                     context = ctx,
-                    renderWidth = 1920,
-                    renderHeight = 1080,
-                    targetFps = 60,
+                    renderWidth = renderWidth,
+                    renderHeight = renderHeight,
+                    targetFps = targetFps,
                     onWatchdog = { flags, _ ->
                         if ((flags and (MilkDropNative.FLAG_PRESET_FAILED or MilkDropNative.FLAG_PRESET_SLOW)) != 0) {
                             onStepPreset(1)
@@ -737,7 +850,6 @@ private fun MilkDropFullScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // Dimmed-MilkDrop Synced Lyrics Overlay (0.68 alpha scrim for crisp legibility).
         if (lyricsOverlay) {
             val activeIdx = snapshot.lyrics.indexOfLast { it.timeMs <= snapshot.anchorPositionMs }.coerceAtLeast(0)
             Box(
@@ -764,7 +876,6 @@ private fun MilkDropFullScreen(
             }
         }
 
-        // Burn-in-safe fading pill
         pillText?.let { msg ->
             Box(
                 modifier = Modifier
@@ -777,7 +888,6 @@ private fun MilkDropFullScreen(
             }
         }
 
-        // Auto-hiding HUD inside TV overscan-safe margins
         if (hudVisible) {
             Column(
                 modifier = Modifier
@@ -786,23 +896,9 @@ private fun MilkDropFullScreen(
                     .background(Color(0xB9101014), RoundedCornerShape(14.dp))
                     .padding(horizontal = 22.dp, vertical = 14.dp),
             ) {
-                Text(
-                    text = snapshot.currentTrack?.title ?: "Spotifast TV",
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = snapshot.currentTrack?.artist ?: "",
-                    color = Color(0xFFB8B8C2),
-                    fontSize = 14.sp,
-                )
-                Text(
-                    text = "◀/▶ Preset   ▲ Lyrics   ▼ Lock   OK HUD   BACK Exit",
-                    color = Color(0xFF9A9AA6),
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
+                Text(snapshot.currentTrack?.title ?: "Spotifast TV", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text(snapshot.currentTrack?.artist ?: "", color = Color(0xFFB8B8C2), fontSize = 14.sp)
+                Text("◀/▶ Preset   ▲ Lyrics   ▼ Lock   OK HUD   BACK Exit", color = Color(0xFF9A9AA6), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             }
         }
     }

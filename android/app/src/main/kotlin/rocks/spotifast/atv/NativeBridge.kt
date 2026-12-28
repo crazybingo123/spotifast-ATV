@@ -39,4 +39,7 @@ object NativeBridge {
     external fun nativeStartActor(filesDir: String, cacheDir: String)
     external fun nativeGetSnapshotJson(): String
     external fun nativeDispatchCommand(command: String, arg: String): Boolean
+
+    // 60fps Visualizer Fast-Path (post-EQ, pre-volume)
+    external fun nativeSampleVisualizer(outBars: FloatArray, outScope: FloatArray): Boolean
 }

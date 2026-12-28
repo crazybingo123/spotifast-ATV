@@ -62,6 +62,22 @@ pub struct TvThemePalette {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct TvEqState {
+    pub enabled: bool,
+    pub preset: String,
+    pub preamp_db: f32,
+    pub bands_db: [f32; 10],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TvFriend {
+    pub name: String,
+    pub track: String,
+    pub artist: String,
+    pub context: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct TvSnapshot {
     pub signed_in: bool,
     pub demo_mode: bool,
@@ -81,6 +97,8 @@ pub struct TvSnapshot {
     pub queue: Vec<TvTrack>,
     pub lyrics: Vec<TvLyricLine>,
     pub devices: Vec<TvDevice>,
+    pub friends: Vec<TvFriend>,
+    pub eq: TvEqState,
     pub theme: TvThemePalette,
 }
 
@@ -99,6 +117,10 @@ pub enum ActorCommand {
     SubmitRedirect { url: String },
     SetDemoMode(bool),
     SetPalette(String),
+    SetEqPreset(String),
+    SetEqBand { band: usize, db: f32 },
+    ToggleEq,
+    ResetEq,
 }
 
 struct ActorHandle {
@@ -166,6 +188,23 @@ fn demo_lyrics(track_id: &str) -> Vec<TvLyricLine> {
             TvLyricLine { time_ms: 8500, text: "MilkDrop dreaming in sixty frames per second".into() },
             TvLyricLine { time_ms: 13000, text: "Volume at zero, visuals still dance".into() },
         ],
+    }
+}
+
+fn eq_preset(name: &str) -> TvEqState {
+    let (preset, preamp_db, bands_db) = match name {
+        "Bass Boost" => ("Bass Boost", -1.5, [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0]),
+        "Rock" => ("Rock", -1.0, [4.0, 3.0, 1.5, -1.0, -1.5, 0.0, 2.0, 3.5, 4.0, 4.0]),
+        "Electronic" => ("Electronic", -2.0, [5.0, 4.0, 1.5, 0.0, -1.5, 1.0, 1.5, 3.0, 4.5, 5.0]),
+        "Vocal" => ("Vocal", -0.5, [-2.0, -1.5, 0.0, 2.5, 4.0, 4.0, 2.5, 1.0, 0.0, -1.0]),
+        "Late Night" => ("Late Night", 0.0, [2.5, 1.5, 0.0, 0.0, 0.5, 0.5, -0.5, -1.5, -2.5, -3.5]),
+        _ => ("Flat", 0.0, [0.0; 10]),
+    };
+    TvEqState {
+        enabled: true,
+        preset: preset.into(),
+        preamp_db,
+        bands_db,
     }
 }
 
@@ -247,6 +286,15 @@ fn initial_snapshot() -> TvSnapshot {
                 active: false,
             },
         ],
+        friends: vec![
+            TvFriend {
+                name: "Living Room Demo".into(),
+                track: "Phosphor Horizon".into(),
+                artist: "Spotifast Demo Synth".into(),
+                context: "Shield Sessions".into(),
+            },
+        ],
+        eq: eq_preset("Flat"),
         theme: palette_by_name("Spotify Dark"),
     }
 }
@@ -409,6 +457,21 @@ fn run_actor(rx: mpsc::Receiver<ActorCommand>, snapshot: Arc<Mutex<TvSnapshot>>)
                     }
                     ActorCommand::SetPalette(name) => {
                         st.theme = palette_by_name(&name);
+                    }
+                    ActorCommand::SetEqPreset(name) => {
+                        st.eq = eq_preset(&name);
+                    }
+                    ActorCommand::SetEqBand { band, db } => {
+                        if band < st.eq.bands_db.len() {
+                            st.eq.bands_db[band] = db.clamp(-12.0, 12.0);
+                            st.eq.preset = "Custom".into();
+                        }
+                    }
+                    ActorCommand::ToggleEq => {
+                        st.eq.enabled = !st.eq.enabled;
+                    }
+                    ActorCommand::ResetEq => {
+                        st.eq = eq_preset("Flat");
                     }
                 }
             }
