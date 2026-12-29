@@ -39,6 +39,11 @@ object NativeBridge {
     external fun nativeStartWebSignIn(clientId: String): String
     external fun nativeStartPlaybackSignIn(): String
 
+    // Diagnostic Logs
+    external fun nativeExportLogs(): String
+    external fun nativeClearLogs()
+    external fun nativeLogEvent(tag: String, message: String)
+
     // Headless TV App Actor
     external fun nativeStartActor(filesDir: String, cacheDir: String)
     external fun nativeGetSnapshotJson(): String

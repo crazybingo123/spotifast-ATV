@@ -1,6 +1,8 @@
 package rocks.spotifast.atv
 
+import android.content.Intent
 import android.net.ConnectivityManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,6 +18,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        NativeBridge.nativeLogEvent(
+            "MainActivity",
+            "onCreate model=${Build.MANUFACTURER} ${Build.MODEL} sdk=${Build.VERSION.SDK_INT}",
+        )
         NativeBridge.nativeStartActor(filesDir.absolutePath, cacheDir.absolutePath)
         PlaybackService.start(this)
 
@@ -25,6 +31,16 @@ class MainActivity : ComponentActivity() {
                 onFindLanIp = { findActiveLanIpv4() },
             )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val uri = intent.data
+        NativeBridge.nativeLogEvent(
+            "MainActivity",
+            "onNewIntent action=${intent.action} scheme=${uri?.scheme} host=${uri?.host}",
+        )
     }
 
     override fun onDestroy() {

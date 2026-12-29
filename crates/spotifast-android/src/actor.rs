@@ -720,6 +720,7 @@ fn drain_backend_events(
         match event {
             Event::Auth(status) => match status {
                 AuthStatus::Connected { username } => {
+                    log::info!("actor: Event::Auth(Connected)");
                     crate::demo_mode::stop();
                     st.signed_in = true;
                     st.demo_mode = false;
@@ -739,12 +740,15 @@ fn drain_backend_events(
                     request_initial_spotify_data(backend, sync);
                 }
                 AuthStatus::WaitingForBrowser { .. } => {
+                    log::info!("actor: Event::Auth(WaitingForBrowser)");
                     st.auth_status = "Authorize Spotifast in your browser.".into();
                 }
                 AuthStatus::Connecting => {
+                    log::info!("actor: Event::Auth(Connecting)");
                     st.auth_status = "Connecting to Spotify...".into();
                 }
                 AuthStatus::SignedOut => {
+                    log::info!("actor: Event::Auth(SignedOut)");
                     let reset = initial_snapshot(themes_dir);
                     *st = reset;
                     sync.local_device_id = None;
@@ -754,15 +758,20 @@ fn drain_backend_events(
                         "Signed out — select Sign in to connect your Spotify account".into();
                 }
                 AuthStatus::Failed(err) => {
+                    log::warn!("actor: Event::Auth(Failed): {err}");
                     st.auth_status = format!("Sign-in failed: {err}");
                 }
                 AuthStatus::Refused(problem) => {
+                    log::warn!("actor: Event::Auth(Refused): {problem:?}");
                     st.auth_status = format!("Sign-in refused: {problem:?}");
                 }
-                AuthStatus::Starting => {}
+                AuthStatus::Starting => {
+                    log::info!("actor: Event::Auth(Starting)");
+                }
             },
             Event::Playback(local_pb) => match local_pb {
                 LocalPlayback::Ready { device_id } => {
+                    log::info!("actor: Event::Playback(Ready device_id={device_id})");
                     st.playback_ready = true;
                     sync.local_device_id = Some(device_id.clone());
                     st.active_device = "Spotifast TV".into();
@@ -778,17 +787,21 @@ fn drain_backend_events(
                     }
                 }
                 LocalPlayback::Authorizing => {
+                    log::info!("actor: Event::Playback(Authorizing)");
                     st.playback_ready = false;
                     st.auth_status = "Step 2: Authorize playback in your browser.".into();
                 }
                 LocalPlayback::Connecting => {
+                    log::info!("actor: Event::Playback(Connecting)");
                     st.auth_status = "Connecting playback engine...".into();
                 }
                 LocalPlayback::Failed(err) => {
+                    log::warn!("actor: Event::Playback(Failed): {err}");
                     st.playback_ready = false;
                     st.auth_status = format!("Playback error: {err}");
                 }
                 LocalPlayback::Unavailable | LocalPlayback::WaitingForNetwork => {
+                    log::info!("actor: Event::Playback({local_pb:?})");
                     st.playback_ready = false;
                 }
             },
@@ -1408,6 +1421,7 @@ fn run_actor(
                     }
                     ActorCommand::StartWebSignIn { client_id } => {
                         auth_request_id = auth_request_id.wrapping_add(1);
+                        log::info!("actor: ActorCommand::StartWebSignIn (req={auth_request_id})");
                         st.auth_status = "Starting Web API PKCE sign-in...".into();
                         #[cfg(target_os = "android")]
                         {
@@ -1422,6 +1436,11 @@ fn run_actor(
                         let _ = client_id;
                     }
                     ActorCommand::StartPlaybackSignIn => {
+                        log::info!(
+                            "actor: ActorCommand::StartPlaybackSignIn (signed_in={}, playback_ready={})",
+                            st.signed_in,
+                            st.playback_ready
+                        );
                         st.auth_status = "Starting playback authorization...".into();
                         #[cfg(target_os = "android")]
                         {
@@ -1431,6 +1450,7 @@ fn run_actor(
                     }
                     ActorCommand::SubmitRedirect { url } => {
                         let ok = url.starts_with("http://127.0.0.1:") || url.starts_with("/login?");
+                        log::info!("actor: ActorCommand::SubmitRedirect (valid_prefix={ok})");
                         if ok {
                             st.auth_status = "Exchanging OAuth code with Spotify...".into();
                             #[cfg(target_os = "android")]

@@ -10,6 +10,8 @@ import android.net.Uri
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -159,14 +161,72 @@ fun SpotifastTvApp(
         }
     }
 
+    var logStatus by remember { mutableStateOf<String?>(null) }
+
+    fun logUi(tag: String, msg: String) {
+        NativeBridge.nativeLogEvent(tag, msg)
+    }
+
+    val saveLogsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val text = NativeBridge.nativeExportLogs()
+                    val os = context.contentResolver.openOutputStream(uri)
+                        ?: return@withContext "Could not open output file"
+                    os.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    "Saved ${text.lines().size} log lines"
+                } catch (t: Throwable) {
+                    "Save failed: ${t.message ?: t.javaClass.simpleName}"
+                }
+            }
+            logStatus = result
+        }
+    }
+
+    fun saveLogsToFile() {
+        val stamp = System.currentTimeMillis() / 1000L
+        saveLogsLauncher.launch("spotifast-atv-logs-$stamp.txt")
+    }
+
+    fun shareLogs() {
+        scope.launch {
+            val text = withContext(Dispatchers.IO) { NativeBridge.nativeExportLogs() }
+            try {
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Spotifast ATV Diagnostic Logs")
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                context.startActivity(Intent.createChooser(share, "Share Spotifast logs"))
+                logStatus = "Opened share sheet (${text.lines().size} lines)"
+            } catch (t: Throwable) {
+                logStatus = "Share failed: ${t.message ?: t.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun clearLogs() {
+        scope.launch(Dispatchers.IO) {
+            NativeBridge.nativeClearLogs()
+        }
+        logStatus = "Logs cleared"
+    }
+
     fun openUrlInBrowser(url: String): Boolean {
         return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val parsed = Uri.parse(url)
+            logUi("Auth", "openUrlInBrowser host=${parsed.host} path=${parsed.path}")
+            val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            logUi("Auth", "openUrlInBrowser failed: ${t.javaClass.simpleName}: ${t.message}")
             false
         }
     }
@@ -177,6 +237,7 @@ fun SpotifastTvApp(
         authPrefs.edit().putString(PREF_CLIENT_ID, trimmed).apply()
         directAuthError = null
         directAuthBusy = true
+        logUi("Auth", "Step 1 button tapped (clientIdLen=${trimmed.length})")
         scope.launch {
             val raw = withContext(Dispatchers.IO) {
                 NativeBridge.nativeStartWebSignIn(trimmed)
@@ -185,6 +246,7 @@ fun SpotifastTvApp(
             val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
             if (obj?.optBoolean("ok") == true) {
                 val url = obj.optString("url").orEmpty()
+                logUi("Auth", "Step 1 got auth URL (len=${url.length})")
                 if (url.isNotBlank()) {
                     if (!openUrlInBrowser(url)) {
                         directAuthError = "No web browser found on this device. Use the Phone QR Code tab instead."
@@ -193,7 +255,9 @@ fun SpotifastTvApp(
                     directAuthError = "Did not receive a Spotify authorization URL."
                 }
             } else {
-                directAuthError = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+                val err = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+                logUi("Auth", "Step 1 failed: $err")
+                directAuthError = err
             }
             refreshSnapshotAsync()
         }
@@ -202,6 +266,7 @@ fun SpotifastTvApp(
     fun startPlaybackSignInOnDevice() {
         directAuthError = null
         directAuthBusy = true
+        logUi("Auth", "Step 2 button tapped (signedIn=${snapshot.signedIn}, playbackReady=${snapshot.playbackReady})")
         scope.launch {
             val raw = withContext(Dispatchers.IO) {
                 NativeBridge.nativeStartPlaybackSignIn()
@@ -210,6 +275,7 @@ fun SpotifastTvApp(
             val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
             if (obj?.optBoolean("ok") == true) {
                 val url = obj.optString("url").orEmpty()
+                logUi("Auth", "Step 2 got playback auth URL (len=${url.length})")
                 if (url.isNotBlank()) {
                     if (!openUrlInBrowser(url)) {
                         directAuthError = "No web browser found on this device. Use the Phone QR Code tab instead."
@@ -218,7 +284,9 @@ fun SpotifastTvApp(
                     directAuthError = "Did not receive a Spotify playback authorization URL."
                 }
             } else {
-                directAuthError = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+                val err = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+                logUi("Auth", "Step 2 failed: $err")
+                directAuthError = err
             }
             refreshSnapshotAsync()
         }
@@ -544,6 +612,9 @@ fun SpotifastTvApp(
                     onRestartCompanion = ::startCompanionSession,
                     onSignOut = { send("sign_out") },
                     onBack = { route = TvRoute.HOME },
+                    logStatus = logStatus,
+                    onSaveLogs = ::saveLogsToFile,
+                    onShareLogs = ::shareLogs,
                 )
                 TvRoute.SETTINGS -> SettingsScreen(
                     snapshot = snapshot,
@@ -551,6 +622,7 @@ fun SpotifastTvApp(
                     volumes = volumes,
                     presetCount = presets.size,
                     packStatus = packStatus,
+                    logStatus = logStatus,
                     demoAudioEnabled = !snapshot.demoMuted,
                     companionActive = companionSession != null,
                     onSelectPalette = { name -> send("set_palette", name) },
@@ -584,6 +656,9 @@ fun SpotifastTvApp(
                     onSignOut = { send("sign_out") },
                     onStopCompanion = ::stopCompanionSession,
                     onRefreshPresets = { refreshPresets() },
+                    onSaveLogs = ::saveLogsToFile,
+                    onShareLogs = ::shareLogs,
+                    onClearLogs = ::clearLogs,
                 )
                 TvRoute.MILKDROP -> Unit
             }
@@ -1380,6 +1455,9 @@ private fun SignInScreen(
     onRestartCompanion: () -> Unit,
     onSignOut: () -> Unit,
     onBack: () -> Unit,
+    logStatus: String?,
+    onSaveLogs: () -> Unit,
+    onShareLogs: () -> Unit,
 ) {
     val palette = snapshot.theme
     val fullyConnected = snapshot.signedIn && snapshot.playbackReady
@@ -1571,6 +1649,14 @@ private fun SignInScreen(
                     color = palette.muted,
                     fontSize = 13.sp,
                 )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("Share Logs", palette, onClick = onShareLogs)
+                    TvButton("Save Logs", palette, onClick = onSaveLogs)
+                }
+                logStatus?.let { msg ->
+                    Text(msg, color = palette.accent, fontSize = 12.sp)
+                }
 
                 // Optional manual callback URL paste fallback in case a browser blocks loopback redirects.
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2016,6 +2102,24 @@ private fun SettingsScreen(
                         onUpdateTvSettings(tvSettings.copy(localFilesPath = vol.path))
                     }
                 }
+            }
+        }
+        item {
+            Text("Diagnostics & Logs", color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Export redacted sign-in and playback logs (OAuth codes and tokens are automatically stripped).",
+                color = palette.muted,
+                fontSize = 12.sp,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton("Share Logs", palette, onClick = onShareLogs)
+                TvButton("Save Logs", palette, onClick = onSaveLogs)
+                TvButton("Clear Logs", palette, onClick = onClearLogs)
+            }
+            logStatus?.let { msg ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(msg, color = palette.accent, fontSize = 12.sp)
             }
         }
     }

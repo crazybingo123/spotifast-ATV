@@ -18,6 +18,7 @@ pub mod companion;
 pub mod demo_mode;
 #[cfg(target_os = "android")]
 mod keystore_sealer;
+pub mod log_buffer;
 pub mod pcm_cabi;
 pub mod presets;
 pub mod tv_settings;

@@ -1122,6 +1122,11 @@ pub fn set_android_auth_url_sink(sink: impl Fn(String, bool) + Send + Sync + 'st
 
 #[cfg(target_os = "android")]
 fn notify_android_auth_url(url: &str, playback: bool) {
+    let has_sink = ANDROID_AUTH_URL_SINK.get().is_some();
+    log::info!(
+        "notify_android_auth_url: playback={playback}, has_sink={has_sink}, url_len={}",
+        url.len()
+    );
     if let Some(sink) = ANDROID_AUTH_URL_SINK.get() {
         sink(url.to_string(), playback);
     }
@@ -2793,10 +2798,18 @@ impl Worker {
                 #[cfg(target_os = "android")]
                 Command::SubmitRedirect { url } => {
                     if let Some(tx) = self.redirect_tx.take() {
-                        let _ = tx.send(url);
+                        let sent = tx.send(url).is_ok();
+                        log::info!("backend: Command::SubmitRedirect forwarded to waiter (sent={sent})");
+                    } else {
+                        log::warn!("backend: Command::SubmitRedirect received with no active redirect_tx");
                     }
                 }
                 Command::CancelSignIn => {
+                    log::info!(
+                        "backend: Command::CancelSignIn (had_cancel={}, authorizing_source={:?})",
+                        self.cancel_signin.is_some(),
+                        self.authorizing_source
+                    );
                     self.authorization_attempt += 1;
                     #[cfg(target_os = "android")]
                     {
@@ -4412,10 +4425,25 @@ impl Worker {
     /// account is tried first; the browser opens only when there is none or
     /// Spotify rejects it (#818, #824).
     fn authorize_playback(&mut self) {
+        log::info!(
+            "authorize_playback: cancel_signin={}, engine_busy={}, engine_some={}, signed_in={}, premium={:?}, has_saved_grant={}, waiting_for_network={}",
+            self.cancel_signin.is_some(),
+            self.engine_busy,
+            self.engine.is_some(),
+            self.signed_in,
+            self.premium,
+            self.playback_grant.is_some(),
+            self.waiting_for_network
+        );
         if self.cancel_signin.is_some() {
+            log::warn!("authorize_playback: skipped because cancel_signin is active");
             return;
         }
         if self.engine_busy {
+            log::warn!(
+                "authorize_playback: skipped because engine_busy=true (engine_retry_quiet={})",
+                self.engine_retry_quiet
+            );
             if std::mem::take(&mut self.engine_retry_quiet) {
                 // A background retry is already connecting: show it.
                 self.authorize_if_rejected = true;
@@ -4424,6 +4452,7 @@ impl Worker {
             return;
         }
         if self.premium == Some(false) {
+            log::warn!("authorize_playback: rejected because account is not Premium");
             self.emit(Event::Playback(LocalPlayback::Failed(
                 PREMIUM_NEEDED.into(),
             )));
@@ -4434,11 +4463,17 @@ impl Worker {
             .as_ref()
             .is_some_and(|grant| playback_account_matches(grant, self.api.account()));
         if saved && self.signed_in && self.engine.is_none() {
+            log::info!("authorize_playback: attempting resume_engine with saved playback grant");
             self.cancel_engine_retry();
             self.pending_playback_grant = None;
             self.authorize_if_rejected = true;
             self.resume_engine();
             if self.engine_busy || self.waiting_for_network {
+                log::info!(
+                    "authorize_playback: resume_engine deferred browser auth (engine_busy={}, waiting_for_network={})",
+                    self.engine_busy,
+                    self.waiting_for_network
+                );
                 return;
             }
             self.authorize_if_rejected = false;
@@ -4453,14 +4488,24 @@ impl Worker {
         let http = match self.http.client() {
             Ok(http) => http,
             Err(error) => {
+                log::warn!("authorize_playback_in_browser: http client error: {error}");
                 self.emit(Event::Error(error));
                 return;
             }
         };
         if self.engine_busy || self.cancel_signin.is_some() {
+            log::warn!(
+                "authorize_playback_in_browser: skipped (engine_busy={}, cancel_signin={})",
+                self.engine_busy,
+                self.cancel_signin.is_some()
+            );
             return;
         }
         let grant = crate::auth::Grant::playback();
+        log::info!(
+            "authorize_playback_in_browser: starting PKCE flow on port {}",
+            grant.redirect_port
+        );
         // Reserve the callback port before touching the saved grant or
         // opening the browser (#899, as #754 did for the Web API). A busy
         // port must keep the saved grant and show the conflict, not send the
