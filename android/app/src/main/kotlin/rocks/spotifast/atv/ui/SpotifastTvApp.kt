@@ -1983,6 +1983,7 @@ private fun SettingsScreen(
     volumes: List<LocalVolume>,
     presetCount: Int,
     packStatus: String?,
+    logStatus: String?,
     demoAudioEnabled: Boolean,
     companionActive: Boolean,
     onSelectPalette: (String) -> Unit,
@@ -1993,6 +1994,9 @@ private fun SettingsScreen(
     onSignOut: () -> Unit,
     onStopCompanion: () -> Unit,
     onRefreshPresets: () -> Unit,
+    onSaveLogs: () -> Unit,
+    onShareLogs: () -> Unit,
+    onClearLogs: () -> Unit,
 ) {
     val palette = snapshot.theme
     val idleChoices = listOf(15, 20, 30, 60, 120)
