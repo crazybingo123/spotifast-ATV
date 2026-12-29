@@ -739,7 +739,7 @@ fn drain_backend_events(
                     request_initial_spotify_data(backend, sync);
                 }
                 AuthStatus::WaitingForBrowser { .. } => {
-                    st.auth_status = "Authorize Spotifast TV in your phone browser.".into();
+                    st.auth_status = "Authorize Spotifast in your browser.".into();
                 }
                 AuthStatus::Connecting => {
                     st.auth_status = "Connecting to Spotify...".into();
@@ -779,7 +779,7 @@ fn drain_backend_events(
                 }
                 LocalPlayback::Authorizing => {
                     st.playback_ready = false;
-                    st.auth_status = "Step 2: Authorize playback in your phone browser.".into();
+                    st.auth_status = "Step 2: Authorize playback in your browser.".into();
                 }
                 LocalPlayback::Connecting => {
                     st.auth_status = "Connecting playback engine...".into();
@@ -1410,18 +1410,24 @@ fn run_actor(
                         auth_request_id = auth_request_id.wrapping_add(1);
                         st.auth_status = "Starting Web API PKCE sign-in...".into();
                         #[cfg(target_os = "android")]
-                        backend.send(spotifast::backend::Command::SignIn {
-                            request: auth_request_id,
-                            config: spotifast::settings::ProxyConfig::default(),
-                            client_id: Some(client_id),
-                        });
+                        {
+                            backend.send(spotifast::backend::Command::CancelSignIn);
+                            backend.send(spotifast::backend::Command::SignIn {
+                                request: auth_request_id,
+                                config: spotifast::settings::ProxyConfig::default(),
+                                client_id: Some(client_id),
+                            });
+                        }
                         #[cfg(not(target_os = "android"))]
                         let _ = client_id;
                     }
                     ActorCommand::StartPlaybackSignIn => {
                         st.auth_status = "Starting playback authorization...".into();
                         #[cfg(target_os = "android")]
-                        backend.send(spotifast::backend::Command::AuthorizePlayback);
+                        {
+                            backend.send(spotifast::backend::Command::CancelSignIn);
+                            backend.send(spotifast::backend::Command::AuthorizePlayback);
+                        }
                     }
                     ActorCommand::SubmitRedirect { url } => {
                         let ok = url.starts_with("http://127.0.0.1:") || url.starts_with("/login?");

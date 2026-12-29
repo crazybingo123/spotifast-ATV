@@ -35,6 +35,10 @@ object NativeBridge {
     external fun nativeStartCompanion(lanIp: String, filesDir: String): String
     external fun nativeStopCompanion()
 
+    // Direct Same-Device OAuth Sign-In (auto-catches 127.0.0.1:8989 & 8898)
+    external fun nativeStartWebSignIn(clientId: String): String
+    external fun nativeStartPlaybackSignIn(): String
+
     // Headless TV App Actor
     external fun nativeStartActor(filesDir: String, cacheDir: String)
     external fun nativeGetSnapshotJson(): String

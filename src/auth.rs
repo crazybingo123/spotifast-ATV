@@ -212,6 +212,37 @@ pub fn listen_for_redirect(port: u16) -> Result<TcpListener> {
     Ok(TcpListener::from_std(listener)?)
 }
 
+async fn handle_redirect_stream(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> Option<String> {
+    let mut reader = BufReader::new(&mut stream).take(REQUEST_LINE_LIMIT);
+    let mut request_line = String::new();
+    match tokio::time::timeout(REQUEST_TIMEOUT, reader.read_line(&mut request_line)).await {
+        Ok(Ok(_)) if request_line.ends_with('\n') => {}
+        _ => return None,
+    }
+    let outcome = parse_request_line(&request_line, expected_state);
+    let (status, body) = match &outcome {
+        Ok(_) => ("200 OK", success_page()),
+        Err(error) => ("400 Bad Request", failure_page(&error.to_string())),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+    match outcome {
+        Ok(code) => Some(code),
+        Err(error) => {
+            // A favicon request or a stale tab is not the redirect; keep waiting.
+            log::debug!("ignored request on the redirect listener: {error}");
+            None
+        }
+    }
+}
+
 /// Listens on a reserved port for Spotify's redirect and returns the
 /// authorization code.
 ///
@@ -226,7 +257,7 @@ pub async fn wait_for_code_on_listener(
     tokio::pin!(deadline);
 
     loop {
-        let (mut stream, _) = tokio::select! {
+        let (stream, _) = tokio::select! {
             accepted = listener.accept() => accepted.context("redirect listener failed")?,
             _ = cancel.changed() => {
                 if *cancel.borrow() { bail!("sign-in cancelled"); }
@@ -235,30 +266,8 @@ pub async fn wait_for_code_on_listener(
             _ = &mut deadline => bail!("sign-in timed out; try again"),
         };
 
-        let mut reader = BufReader::new(&mut stream).take(REQUEST_LINE_LIMIT);
-        let mut request_line = String::new();
-        match tokio::time::timeout(REQUEST_TIMEOUT, reader.read_line(&mut request_line)).await {
-            Ok(Ok(_)) if request_line.ends_with('\n') => {}
-            _ => continue,
-        }
-        let outcome = parse_request_line(&request_line, expected_state);
-        let (status, body) = match &outcome {
-            Ok(_) => ("200 OK", success_page()),
-            Err(error) => ("400 Bad Request", failure_page(&error.to_string())),
-        };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-        match outcome {
-            Ok(code) => return Ok(code),
-            Err(error) => {
-                // A favicon request or a stale tab is not the redirect; keep waiting.
-                log::debug!("ignored request on the redirect listener: {error}");
-                continue;
-            }
+        if let Some(code) = handle_redirect_stream(stream, expected_state).await {
+            return Ok(code);
         }
     }
 }
@@ -338,6 +347,86 @@ pub async fn wait_for_code_from_channel(
         _ = &mut deadline => bail!("sign-in timed out; try again"),
     };
     parse_redirect_url(&url, expected_state)
+}
+
+/// Waits for Spotify's OAuth code from either a local loopback redirect
+/// listener (when the browser runs on the same device) or a pasted callback
+/// URL delivered via `rx` (when a separate companion device submits the URL).
+pub async fn wait_for_code_from_listener_or_channel(
+    listener: Option<TcpListener>,
+    mut rx: tokio::sync::oneshot::Receiver<String>,
+    expected_state: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<String> {
+    let Some(listener) = listener else {
+        return wait_for_code_from_channel(rx, expected_state, cancel).await;
+    };
+
+    let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut rx_open = true;
+
+    loop {
+        enum Source {
+            Accepted(std::io::Result<(tokio::net::TcpStream, SocketAddr)>),
+            Channel(std::result::Result<String, tokio::sync::oneshot::error::RecvError>),
+            Cancelled,
+            TimedOut,
+        }
+
+        let event = tokio::select! {
+            accepted = listener.accept() => Source::Accepted(accepted),
+            received = &mut rx, if rx_open => Source::Channel(received),
+            _ = cancel.changed() => Source::Cancelled,
+            _ = &mut deadline => Source::TimedOut,
+        };
+
+        match event {
+            Source::Accepted(Ok((stream, _))) => {
+                if let Some(code) = handle_redirect_stream(stream, expected_state).await {
+                    return Ok(code);
+                }
+            }
+            Source::Accepted(Err(error)) => {
+                return Err(error).context("redirect listener failed");
+            }
+            Source::Channel(Ok(url)) => {
+                return parse_redirect_url(&url, expected_state);
+            }
+            Source::Channel(Err(_)) => {
+                rx_open = false;
+                if *cancel.borrow() {
+                    bail!("sign-in cancelled");
+                }
+            }
+            Source::Cancelled => {
+                if *cancel.borrow() {
+                    bail!("sign-in cancelled");
+                }
+            }
+            Source::TimedOut => bail!("sign-in timed out; try again"),
+        }
+    }
+}
+
+/// Binds the loopback redirect port on Android when available (so same-device
+/// browser sign-in completes automatically) while still accepting a pasted or
+/// companion-submitted redirect URL through `rx`.
+pub async fn wait_for_code_android(
+    port: u16,
+    rx: tokio::sync::oneshot::Receiver<String>,
+    expected_state: &str,
+    cancel: watch::Receiver<bool>,
+) -> Result<String> {
+    let listener = match listen_for_redirect(port) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            // Brief retry in case a just-cancelled sign-in task is still releasing the socket.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            listen_for_redirect(port).ok()
+        }
+    };
+    wait_for_code_from_listener_or_channel(listener, rx, expected_state, cancel).await
 }
 
 pub async fn exchange_code(
@@ -525,15 +614,21 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn page(title: &str, heading: &str, body: &str, accent: &str) -> String {
+fn page(title: &str, heading: &str, body: &str, accent: &str, return_button: bool) -> String {
+    let action = if return_button {
+        "<a class=\"btn\" href=\"spotifast://auth-done\">Return to Spotifast</a>"
+    } else {
+        ""
+    };
     format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>\
-<style>:root{{color-scheme:dark}}body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1114;color:#e8eaed;font-family:Inter,system-ui,sans-serif}}\
+<style>:root{{color-scheme:dark}}body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1114;color:#e8eaed;font-family:Inter,system-ui,sans-serif;padding:1rem;box-sizing:border-box}}\
 main{{max-width:28rem;padding:2.5rem;border-radius:1.25rem;background:#181b20;box-shadow:0 20px 60px rgba(0,0,0,.5);text-align:center}}\
 .mark{{width:64px;height:64px;border-radius:50%;background:{accent};display:grid;place-items:center;margin:0 auto 1.25rem}}\
-.mark svg{{width:30px;height:30px;fill:#0f1114}}h1{{font-size:1.4rem;margin:.25rem 0 .5rem}}p{{color:#a5adba;line-height:1.5;margin:0}}</style>\
+.mark svg{{width:30px;height:30px;fill:#0f1114}}h1{{font-size:1.4rem;margin:.25rem 0 .5rem}}p{{color:#a5adba;line-height:1.5;margin:0}}\
+.btn{{display:inline-block;margin-top:1.5rem;padding:.75rem 1.5rem;border-radius:999px;background:{accent};color:#0f1114;font-weight:700;text-decoration:none}}</style>\
 <main><div class=\"mark\"><svg viewBox=\"0 0 24 24\"><path d=\"M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z\"/></svg></div>\
-<h1>{heading}</h1><p>{body}</p></main><script>setTimeout(function(){{window.close()}},1500)</script></html>"
+<h1>{heading}</h1><p>{body}</p>{action}</main><script>setTimeout(function(){{window.close()}},1500)</script></html>"
     )
 }
 
@@ -543,6 +638,7 @@ fn success_page() -> String {
         "You're signed in",
         "You can close this tab and go back to Spotifast.",
         "#1ed760",
+        cfg!(target_os = "android"),
     )
 }
 
@@ -552,6 +648,7 @@ fn failure_page(reason: &str) -> String {
         "Sign-in didn't complete",
         &format!("{reason}. Return to Spotifast and try again."),
         "#f5717f",
+        cfg!(target_os = "android"),
     )
 }
 
@@ -818,5 +915,49 @@ mod tests {
         );
         assert!(parse_redirect_url("not-a-url", "ok").is_err());
         assert!(parse_redirect_url("", "ok").is_err());
+    }
+
+    #[tokio::test]
+    async fn listener_or_channel_accepts_same_device_loopback_redirect() {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            wait_for_code_from_listener_or_channel(Some(listener), rx, "state-1", cancel_rx).await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /login?code=same-device-code&state=state-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let code = task.await.unwrap().unwrap();
+        assert_eq!(code, "same-device-code");
+    }
+
+    #[tokio::test]
+    async fn listener_or_channel_accepts_companion_channel_while_listening() {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            wait_for_code_from_listener_or_channel(Some(listener), rx, "state-2", cancel_rx).await
+        });
+
+        tx.send("http://127.0.0.1:8989/login?code=companion-code&state=state-2".into())
+            .unwrap();
+
+        let code = task.await.unwrap().unwrap();
+        assert_eq!(code, "companion-code");
     }
 }

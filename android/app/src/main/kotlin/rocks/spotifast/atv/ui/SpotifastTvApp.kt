@@ -1,6 +1,12 @@
 package rocks.spotifast.atv.ui
 
 import android.app.Activity
+import android.app.UiModeManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -11,6 +17,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,6 +32,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
@@ -93,6 +102,16 @@ private data class CompanionSession(
 )
 
 private val EQ_FREQS = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
+private const val PREFS_AUTH_HELPER = "spotifast_auth_helper"
+private const val PREF_CLIENT_ID = "spotify_client_id"
+
+private fun isTelevisionDevice(context: Context): Boolean {
+    val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    if (uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) {
+        return true
+    }
+    return context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+}
 
 @Composable
 fun SpotifastTvApp(
@@ -106,11 +125,20 @@ fun SpotifastTvApp(
     var presetIndex by remember { mutableStateOf(0) }
     var companionSession by remember { mutableStateOf<CompanionSession?>(null) }
     var companionError by remember { mutableStateOf<String?>(null) }
+    var directAuthError by remember { mutableStateOf<String?>(null) }
+    var directAuthBusy by remember { mutableStateOf(false) }
     var packStatus by remember { mutableStateOf<String?>(null) }
     var lastInteractionMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
     val presetsDir = remember(filesDir) { File(filesDir, "milkdrop").apply { mkdirs() } }
     val context = LocalContext.current
+    val isTv = remember(context) { isTelevisionDevice(context) }
+    val authPrefs = remember(context) {
+        context.getSharedPreferences(PREFS_AUTH_HELPER, Context.MODE_PRIVATE)
+    }
+    var savedClientId by remember {
+        mutableStateOf(authPrefs.getString(PREF_CLIENT_ID, "").orEmpty())
+    }
     val volumes = remember(context) { listStorageVolumes(context) }
     val scope = rememberCoroutineScope()
 
@@ -131,12 +159,77 @@ fun SpotifastTvApp(
         }
     }
 
+    fun openUrlInBrowser(url: String): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun startWebSignInOnDevice(clientId: String) {
+        val trimmed = clientId.trim()
+        savedClientId = trimmed
+        authPrefs.edit().putString(PREF_CLIENT_ID, trimmed).apply()
+        directAuthError = null
+        directAuthBusy = true
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.nativeStartWebSignIn(trimmed)
+            }
+            directAuthBusy = false
+            val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
+            if (obj?.optBoolean("ok") == true) {
+                val url = obj.optString("url").orEmpty()
+                if (url.isNotBlank()) {
+                    if (!openUrlInBrowser(url)) {
+                        directAuthError = "No web browser found on this device. Use the Phone QR Code tab instead."
+                    }
+                } else {
+                    directAuthError = "Did not receive a Spotify authorization URL."
+                }
+            } else {
+                directAuthError = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+            }
+            refreshSnapshotAsync()
+        }
+    }
+
+    fun startPlaybackSignInOnDevice() {
+        directAuthError = null
+        directAuthBusy = true
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.nativeStartPlaybackSignIn()
+            }
+            directAuthBusy = false
+            val obj = try { JSONObject(raw) } catch (_: Throwable) { null }
+            if (obj?.optBoolean("ok") == true) {
+                val url = obj.optString("url").orEmpty()
+                if (url.isNotBlank()) {
+                    if (!openUrlInBrowser(url)) {
+                        directAuthError = "No web browser found on this device. Use the Phone QR Code tab instead."
+                    }
+                } else {
+                    directAuthError = "Did not receive a Spotify playback authorization URL."
+                }
+            } else {
+                directAuthError = obj?.optString("error")?.takeIf(String::isNotBlank) ?: raw
+            }
+            refreshSnapshotAsync()
+        }
+    }
+
     fun startCompanionSession() {
         companionError = null
         val ip = onFindLanIp()
         if (ip == null) {
             companionSession = null
-            companionError = "No active Wi-Fi or Ethernet connection found. Connect your TV to the same network as your phone."
+            companionError = "No active Wi-Fi or Ethernet connection found. Connect to Wi-Fi, or use \"On this device\" sign-in instead."
             return
         }
         scope.launch {
@@ -173,7 +266,8 @@ fun SpotifastTvApp(
 
     fun openSignIn() {
         route = TvRoute.SIGN_IN
-        if (companionSession == null) {
+        directAuthError = null
+        if (isTv && companionSession == null) {
             startCompanionSession()
         }
     }
@@ -348,13 +442,23 @@ fun SpotifastTvApp(
             onSelect = { route = it },
         )
 
-        // Main content canvas with generous TV overscan padding.
-        Box(
+        // Main content canvas: generous TV overscan padding on wide screens, compact on phones.
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxHeight()
-                .padding(start = 32.dp, end = 44.dp, top = 28.dp, bottom = 24.dp),
+                .fillMaxHeight(),
         ) {
+            val compact = maxWidth < 600.dp
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = if (compact) 14.dp else 32.dp,
+                        end = if (compact) 14.dp else 44.dp,
+                        top = if (compact) 18.dp else 28.dp,
+                        bottom = if (compact) 16.dp else 24.dp,
+                    ),
+            ) {
             when (route) {
                 TvRoute.HOME -> HomeScreen(
                     snapshot = snapshot,
@@ -424,9 +528,20 @@ fun SpotifastTvApp(
                 )
                 TvRoute.SIGN_IN -> SignInScreen(
                     snapshot = snapshot,
+                    isTv = isTv,
+                    initialClientId = savedClientId,
+                    directAuthBusy = directAuthBusy,
+                    directAuthError = directAuthError,
                     session = companionSession,
                     errorMessage = companionError,
-                    onRestart = ::startCompanionSession,
+                    onStartWebSignIn = ::startWebSignInOnDevice,
+                    onStartPlaybackSignIn = ::startPlaybackSignInOnDevice,
+                    onSubmitRedirect = { url ->
+                        directAuthError = null
+                        send("submit_redirect", url)
+                    },
+                    onOpenUrl = { url -> openUrlInBrowser(url) },
+                    onRestartCompanion = ::startCompanionSession,
                     onSignOut = { send("sign_out") },
                     onBack = { route = TvRoute.HOME },
                 )
@@ -471,6 +586,7 @@ fun SpotifastTvApp(
                     onRefreshPresets = { refreshPresets() },
                 )
                 TvRoute.MILKDROP -> Unit
+            }
             }
         }
     }
@@ -1251,18 +1367,38 @@ private fun NowPlayingScreen(
 @Composable
 private fun SignInScreen(
     snapshot: TvSnapshot,
+    isTv: Boolean,
+    initialClientId: String,
+    directAuthBusy: Boolean,
+    directAuthError: String?,
     session: CompanionSession?,
     errorMessage: String?,
-    onRestart: () -> Unit,
+    onStartWebSignIn: (String) -> Unit,
+    onStartPlaybackSignIn: () -> Unit,
+    onSubmitRedirect: (String) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onRestartCompanion: () -> Unit,
     onSignOut: () -> Unit,
     onBack: () -> Unit,
 ) {
     val palette = snapshot.theme
     val fullyConnected = snapshot.signedIn && snapshot.playbackReady
+    var useQrMode by remember(isTv) { mutableStateOf(isTv) }
+    var clientId by remember(initialClientId) { mutableStateOf(initialClientId) }
+    var showManualPaste by remember { mutableStateOf(false) }
+    var manualRedirectUrl by remember { mutableStateOf("") }
+
+    LaunchedEffect(useQrMode) {
+        if (useQrMode && session == null) {
+            onRestartCompanion()
+        }
+    }
 
     Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1272,7 +1408,7 @@ private fun SignInScreen(
             Text(
                 text = if (fullyConnected) "Spotify Account" else "Sign in to Spotify",
                 color = palette.text,
-                fontSize = 30.sp,
+                fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1286,9 +1422,10 @@ private fun SignInScreen(
         if (fullyConnected) {
             Column(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.White.copy(alpha = 0.06f))
-                    .padding(24.dp),
+                    .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(snapshot.authStatus, color = palette.accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -1304,112 +1441,300 @@ private fun SignInScreen(
                 )
             }
         } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(40.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                // Left: Scannable QR Code card (exact Spotify TV sign-in pattern)
+            // Mode selector: direct browser sign-in on this device (default on phones) vs TV QR Code.
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton(
+                    label = "On this device",
+                    palette = palette,
+                    primary = !useQrMode,
+                    onClick = { useQrMode = false },
+                )
+                TvButton(
+                    label = "Phone QR Code",
+                    palette = palette,
+                    primary = useQrMode,
+                    onClick = { useQrMode = true },
+                )
+            }
+
+            // Shared 2-step progress badges.
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(
+                    text = if (snapshot.signedIn) "✓ Step 1: Web API" else "○ Step 1: Web API",
+                    color = if (snapshot.signedIn) palette.accent else palette.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = if (snapshot.playbackReady) "✓ Step 2: Playback & Connect" else "○ Step 2: Playback & Connect",
+                    color = if (snapshot.playbackReady) palette.accent else palette.muted,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            if (!useQrMode) {
+                // Direct same-device sign-in (works on phones over Wi-Fi or cellular; auto-catches 127.0.0.1 callback).
                 Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (session != null) {
-                        QrCodeView(content = session.url, size = 240.dp)
-                        Text(
-                            text = "Code: ${session.pairingCode}",
-                            color = palette.text,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 3.sp,
+                    Text(
+                        text = if (snapshot.signedIn) "Step 1: Web API (Connected)" else "Step 1: Spotify Web API",
+                        color = if (snapshot.signedIn) palette.accent else Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Use your personal Spotify Developer app with redirect URI http://127.0.0.1:8989/login, paste its 32-character Client ID below, and approve in your browser. Spotifast catches the callback automatically.",
+                        color = palette.muted,
+                        fontSize = 13.sp,
+                    )
+                    OutlinedTextField(
+                        value = clientId,
+                        onValueChange = { clientId = it },
+                        placeholder = { Text("32-character Spotify Client ID", color = palette.muted) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = palette.text,
+                            focusedBorderColor = palette.accent,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvButton(
+                            label = if (directAuthBusy) "Opening Spotify..." else "Authorize Web API in Browser",
+                            palette = palette,
+                            primary = !snapshot.signedIn,
+                            onClick = {
+                                if (!directAuthBusy) onStartWebSignIn(clientId)
+                            },
                         )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(240.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color.White.copy(alpha = 0.06f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = errorMessage ?: "Starting pairing server...",
-                                color = palette.muted,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(16.dp),
-                            )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (snapshot.playbackReady) "Step 2: Playback & Connect (Connected)" else "Step 2: Playback & Spotify Connect",
+                        color = if (snapshot.playbackReady) palette.accent else Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = if (snapshot.signedIn) {
+                            "Approve local playback in your browser (Spotify Premium). Spotifast catches the 127.0.0.1:8898 callback automatically."
+                        } else {
+                            "Complete Step 1 first, then tap below to authorize local playback and Spotify Connect."
+                        },
+                        color = palette.muted,
+                        fontSize = 13.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvButton(
+                            label = if (directAuthBusy) "Opening Spotify..." else "Authorize Playback in Browser",
+                            palette = palette,
+                            primary = snapshot.signedIn && !snapshot.playbackReady,
+                            onClick = {
+                                if (!directAuthBusy) onStartPlaybackSignIn()
+                            },
+                        )
+                        if (snapshot.signedIn) {
+                            TvButton("Continue without local playback", palette, onClick = onBack)
                         }
                     }
                 }
 
-                // Right: Clear 2-step progress + instructions + manual pairing URL
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                directAuthError?.let { err ->
                     Text(
-                        text = if (snapshot.signedIn) "Almost done — finish Step 2 on your phone" else "Scan with your phone",
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = err,
+                        color = Color(0xFFFF7A85),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
                     )
+                }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(
-                            text = if (snapshot.signedIn) "✓ Step 1: Web API" else "○ Step 1: Web API",
-                            color = if (snapshot.signedIn) palette.accent else palette.text,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (snapshot.playbackReady) "✓ Step 2: Playback & Connect" else "○ Step 2: Playback & Connect",
-                            color = if (snapshot.playbackReady) palette.accent else palette.muted,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                Text(
+                    text = "Status: ${snapshot.authStatus}",
+                    color = palette.muted,
+                    fontSize = 13.sp,
+                )
 
-                    Text(
-                        text = "1. Connect your phone to the same Wi-Fi network as this TV.",
-                        color = palette.text,
-                        fontSize = 14.sp,
+                // Optional manual callback URL paste fallback in case a browser blocks loopback redirects.
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TvButton(
+                        label = if (showManualPaste) "Hide Manual Callback Paste" else "Having trouble? Paste callback URL manually",
+                        palette = palette,
+                        onClick = { showManualPaste = !showManualPaste },
                     )
-                    Text(
-                        text = "2. Scan the QR code, or open the short address below and enter the 6-character code.",
-                        color = palette.text,
-                        fontSize = 14.sp,
-                    )
-                    Text(
-                        text = "3. Complete both Step 1 and Step 2 in the browser — this TV connects automatically.",
-                        color = palette.text,
-                        fontSize = 14.sp,
-                    )
-
-                    session?.let { s ->
+                    if (showManualPaste) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color.White.copy(alpha = 0.06f))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.05f))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Text("Manual address (enter code ${s.pairingCode}):", color = palette.muted, fontSize = 12.sp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(s.shortUrl, color = palette.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "If your browser did not complete sign-in automatically, copy the full http://127.0.0.1:... URL from the address bar and submit it here.",
+                                color = palette.muted,
+                                fontSize = 12.sp,
+                            )
+                            OutlinedTextField(
+                                value = manualRedirectUrl,
+                                onValueChange = { manualRedirectUrl = it },
+                                placeholder = { Text("http://127.0.0.1:8989/login?code=...&state=...", color = palette.muted) },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = palette.text,
+                                    focusedBorderColor = palette.accent,
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            TvButton(
+                                label = "Submit Callback URL",
+                                palette = palette,
+                                primary = manualRedirectUrl.isNotBlank(),
+                                onClick = {
+                                    val trimmed = manualRedirectUrl.trim()
+                                    if (trimmed.isNotEmpty()) {
+                                        onSubmitRedirect(trimmed)
+                                        manualRedirectUrl = ""
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            } else {
+                // LAN Phone Companion QR Code mode (for Android TV / Nvidia Shield).
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val stacked = maxWidth < 560.dp
+                    val qrBlock: @Composable () -> Unit = {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            val qrSize = if (stacked) 190.dp else 240.dp
+                            if (session != null) {
+                                QrCodeView(content = session.url, size = qrSize)
+                                Text(
+                                    text = "Code: ${session.pairingCode}",
+                                    color = palette.text,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 3.sp,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(qrSize)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.White.copy(alpha = 0.06f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = errorMessage ?: "Starting pairing server...",
+                                        color = palette.muted,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(16.dp),
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    Text(
-                        text = "Status: ${snapshot.authStatus}",
-                        color = palette.muted,
-                        fontSize = 13.sp,
-                    )
+                    val detailsBlock: @Composable (Modifier) -> Unit = { mod ->
+                        Column(
+                            modifier = mod,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = if (snapshot.signedIn) "Almost done — finish Step 2 on your phone" else "Scan with your phone",
+                                color = Color.White,
+                                fontSize = if (stacked) 20.sp else 24.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "1. Connect your phone to the same Wi-Fi network as this TV.",
+                                color = palette.text,
+                                fontSize = 14.sp,
+                            )
+                            Text(
+                                text = "2. Scan the QR code, or open the short address below and enter the 6-character code.",
+                                color = palette.text,
+                                fontSize = 14.sp,
+                            )
+                            Text(
+                                text = "3. Complete both Step 1 and Step 2 in the browser — this TV connects automatically.",
+                                color = palette.text,
+                                fontSize = 14.sp,
+                            )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TvButton("Refresh QR Code", palette, primary = session == null, onClick = onRestart)
-                        if (snapshot.signedIn) {
-                            TvButton("Continue without local playback", palette, onClick = onBack)
+                            session?.let { s ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Text("Manual address (enter code ${s.pairingCode}):", color = palette.muted, fontSize = 12.sp)
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(s.shortUrl, color = palette.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+
+                            Text(
+                                text = "Status: ${snapshot.authStatus}",
+                                color = palette.muted,
+                                fontSize = 13.sp,
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvButton("Refresh QR Code", palette, primary = session == null, onClick = onRestartCompanion)
+                                session?.let { s ->
+                                    TvButton("Open in Browser", palette, onClick = { onOpenUrl(s.url) })
+                                }
+                                if (snapshot.signedIn) {
+                                    TvButton("Continue without local playback", palette, onClick = onBack)
+                                }
+                            }
+                        }
+                    }
+
+                    if (stacked) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            qrBlock()
+                            detailsBlock(Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(40.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            qrBlock()
+                            detailsBlock(Modifier.weight(1f))
                         }
                     }
                 }
@@ -1599,7 +1924,7 @@ private fun SettingsScreen(
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvButton(
-                    label = if (snapshot.signedIn) "Account & Phone Companion" else "Sign in to Spotify (QR Code)",
+                    label = if (snapshot.signedIn) "Account & Phone Companion" else "Sign in to Spotify",
                     palette = palette,
                     primary = !snapshot.signedIn,
                     onClick = onOpenSignIn,
