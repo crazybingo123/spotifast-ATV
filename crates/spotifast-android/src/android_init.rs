@@ -24,37 +24,49 @@ fn auth_waiter_slot() -> &'static Mutex<Option<std::sync::mpsc::Sender<String>>>
     AUTH_URL_WAITER.get_or_init(|| Mutex::new(None))
 }
 
+fn start_web_signin_and_wait_url(client_id: &str) -> Result<String, String> {
+    let trimmed = client_id.trim();
+    if !spotifast::auth::looks_like_client_id(trimmed) {
+        return Err("Enter a valid 32-character hexadecimal Spotify Client ID.".to_string());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    crate::actor::dispatch(crate::actor::ActorCommand::StartWebSignIn {
+        client_id: trimmed.to_string(),
+    })?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| {
+            let _ = auth_waiter_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            "timed out waiting for Spotify Web API authorization URL".to_string()
+        })
+}
+
+fn start_playback_signin_and_wait_url() -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    crate::actor::dispatch(crate::actor::ActorCommand::StartPlaybackSignIn)?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| {
+            let _ = auth_waiter_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            "timed out waiting for Spotify playback authorization URL".to_string()
+        })
+}
+
 struct BridgeCompanionCallbacks;
 
 impl CompanionCallbacks for BridgeCompanionCallbacks {
     fn on_start_web_signin(&self, client_id: &str) -> Result<String, String> {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-        crate::actor::dispatch(crate::actor::ActorCommand::StartWebSignIn {
-            client_id: client_id.trim().to_string(),
-        })?;
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|_| {
-                let _ = auth_waiter_slot()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take();
-                "timed out waiting for Spotify Web API authorization URL".to_string()
-            })
+        start_web_signin_and_wait_url(client_id)
     }
 
     fn on_start_playback_signin(&self) -> Result<String, String> {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-        crate::actor::dispatch(crate::actor::ActorCommand::StartPlaybackSignIn)?;
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|_| {
-                let _ = auth_waiter_slot()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take();
-                "timed out waiting for Spotify playback authorization URL".to_string()
-            })
+        start_playback_signin_and_wait_url()
     }
 
     fn on_submit_redirect(&self, url: &str) -> Result<(), String> {
@@ -470,6 +482,42 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStopCompanion
     {
         handle.stop();
     }
+}
+
+// --- Direct Same-Device OAuth Sign-In JNI ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStartWebSignIn(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    client_id: JString,
+) -> jobject {
+    unowned_env
+        .with_env(|env| {
+            let id = read_jstring(env, &client_id).unwrap_or_default();
+            let json = match start_web_signin_and_wait_url(&id) {
+                Ok(url) => serde_json::json!({ "ok": true, "url": url }),
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            };
+            Ok::<jobject, jni::errors::Error>(to_jstring(env, &json.to_string()))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStartPlaybackSignIn(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+) -> jobject {
+    unowned_env
+        .with_env(|env| {
+            let json = match start_playback_signin_and_wait_url() {
+                Ok(url) => serde_json::json!({ "ok": true, "url": url }),
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            };
+            Ok::<jobject, jni::errors::Error>(to_jstring(env, &json.to_string()))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 // --- Headless TV App Actor JNI ---
