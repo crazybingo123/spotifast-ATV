@@ -80,9 +80,31 @@ jobs:
           cargo ndk -t arm64-v8a -P 28 -o android/app/src/main/jniLibs \
             build --profile android -p spotifast-android
 
+      - name: Decode persistent signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KS_PATH="${{ runner.temp }}/spotifast-atv.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          else
+            echo "No persistent keystore configured; using default debug signing."
+          fi
+
       - name: Build Android TV debug APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle --no-daemon assembleDebug
+
+      - name: Clean up signing keystore
+        if: always()
+        shell: bash
+        run: rm -f "${{ runner.temp }}/spotifast-atv.jks"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
