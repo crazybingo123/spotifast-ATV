@@ -13,8 +13,8 @@ android {
         applicationId = "rocks.spotifast.atv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.19.0-alpha.8"
+        versionCode = 8
+        versionName = "0.19.0-alpha.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
