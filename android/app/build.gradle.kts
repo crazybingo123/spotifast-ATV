@@ -13,8 +13,8 @@ android {
         applicationId = "rocks.spotifast.atv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.19.0-alpha.5"
+        versionCode = 6
+        versionName = "0.19.0-alpha.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -26,6 +26,26 @@ android {
                     "-DANDROID_STL=c++_shared",
                     "-DANDROID_PLATFORM=android-28"
                 )
+            }
+        }
+    }
+
+    val ciKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val ciKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val ciKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+    val ciKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+    val hasCiKeystore = !ciKeystorePath.isNullOrBlank() &&
+        !ciKeystorePassword.isNullOrBlank() &&
+        !ciKeyAlias.isNullOrBlank() &&
+        !ciKeyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasCiKeystore) {
+            create("persistent") {
+                storeFile = file(ciKeystorePath!!)
+                storePassword = ciKeystorePassword
+                keyAlias = ciKeyAlias
+                keyPassword = ciKeyPassword
             }
         }
     }
@@ -44,9 +64,15 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasCiKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
         debug {
             isMinifyEnabled = false
+            if (hasCiKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
     }
 
