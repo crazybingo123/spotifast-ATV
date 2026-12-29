@@ -359,9 +359,17 @@ pub async fn wait_for_code_from_listener_or_channel(
     mut cancel: watch::Receiver<bool>,
 ) -> Result<String> {
     let Some(listener) = listener else {
+        log::info!("oauth waiter: no loopback listener bound, waiting on channel only");
         return wait_for_code_from_channel(rx, expected_state, cancel).await;
     };
 
+    log::info!(
+        "oauth waiter: listening on {} and channel",
+        listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "unknown".to_string())
+    );
     let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
     tokio::pin!(deadline);
     let mut rx_open = true;
@@ -383,17 +391,23 @@ pub async fn wait_for_code_from_listener_or_channel(
 
         match event {
             Source::Accepted(Ok((stream, _))) => {
+                log::info!("oauth waiter: accepted loopback redirect connection");
                 if let Some(code) = handle_redirect_stream(stream, expected_state).await {
+                    log::info!("oauth waiter: received valid authorization code via loopback");
                     return Ok(code);
                 }
+                log::debug!("oauth waiter: loopback request ignored (not matching redirect)");
             }
             Source::Accepted(Err(error)) => {
+                log::warn!("oauth waiter: loopback accept failed: {error}");
                 return Err(error).context("redirect listener failed");
             }
             Source::Channel(Ok(url)) => {
+                log::info!("oauth waiter: received redirect URL via channel ({} bytes)", url.len());
                 return parse_redirect_url(&url, expected_state);
             }
             Source::Channel(Err(_)) => {
+                log::debug!("oauth waiter: redirect channel closed");
                 rx_open = false;
                 if *cancel.borrow() {
                     bail!("sign-in cancelled");
@@ -401,10 +415,14 @@ pub async fn wait_for_code_from_listener_or_channel(
             }
             Source::Cancelled => {
                 if *cancel.borrow() {
+                    log::info!("oauth waiter: sign-in cancelled");
                     bail!("sign-in cancelled");
                 }
             }
-            Source::TimedOut => bail!("sign-in timed out; try again"),
+            Source::TimedOut => {
+                log::warn!("oauth waiter: sign-in timed out");
+                bail!("sign-in timed out; try again");
+            }
         }
     }
 }
@@ -419,11 +437,24 @@ pub async fn wait_for_code_android(
     cancel: watch::Receiver<bool>,
 ) -> Result<String> {
     let listener = match listen_for_redirect(port) {
-        Ok(l) => Some(l),
-        Err(_) => {
+        Ok(l) => {
+            log::info!("wait_for_code_android: bound 127.0.0.1:{port}");
+            Some(l)
+        }
+        Err(first_err) => {
+            log::warn!("wait_for_code_android: bind 127.0.0.1:{port} failed ({first_err}); retrying in 50ms");
             // Brief retry in case a just-cancelled sign-in task is still releasing the socket.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            listen_for_redirect(port).ok()
+            match listen_for_redirect(port) {
+                Ok(l) => {
+                    log::info!("wait_for_code_android: retry bound 127.0.0.1:{port}");
+                    Some(l)
+                }
+                Err(retry_err) => {
+                    log::warn!("wait_for_code_android: retry bind 127.0.0.1:{port} failed ({retry_err}); falling back to manual channel");
+                    None
+                }
+            }
         }
     };
     wait_for_code_from_listener_or_channel(listener, rx, expected_state, cancel).await

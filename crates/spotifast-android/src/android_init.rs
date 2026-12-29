@@ -24,38 +24,63 @@ fn auth_waiter_slot() -> &'static Mutex<Option<std::sync::mpsc::Sender<String>>>
     AUTH_URL_WAITER.get_or_init(|| Mutex::new(None))
 }
 
+fn summarize_redirect_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (prefix, query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+    let has_code = query.split('&').any(|p| p.starts_with("code="));
+    let has_state = query.split('&').any(|p| p.starts_with("state="));
+    let has_error = query.split('&').any(|p| p.starts_with("error="));
+    let base = prefix.split('#').next().unwrap_or(prefix);
+    format!("{base} (has_code={has_code}, has_state={has_state}, has_error={has_error})")
+}
+
 fn start_web_signin_and_wait_url(client_id: &str) -> Result<String, String> {
     let trimmed = client_id.trim();
     if !spotifast::auth::looks_like_client_id(trimmed) {
+        log::warn!("start_web_signin rejected: invalid Client ID format (len={})", trimmed.len());
         return Err("Enter a valid 32-character hexadecimal Spotify Client ID.".to_string());
     }
+    log::info!("start_web_signin: dispatching StartWebSignIn (client_id_len={})", trimmed.len());
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     crate::actor::dispatch(crate::actor::ActorCommand::StartWebSignIn {
         client_id: trimmed.to_string(),
     })?;
-    rx.recv_timeout(std::time::Duration::from_secs(10))
-        .map_err(|_| {
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(url) => {
+            log::info!("start_web_signin: received auth URL ({} bytes)", url.len());
+            Ok(url)
+        }
+        Err(err) => {
+            log::warn!("start_web_signin: timed out waiting for auth URL: {err}");
             let _ = auth_waiter_slot()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
-            "timed out waiting for Spotify Web API authorization URL".to_string()
-        })
+            Err("timed out waiting for Spotify Web API authorization URL".to_string())
+        }
+    }
 }
 
 fn start_playback_signin_and_wait_url() -> Result<String, String> {
+    log::info!("start_playback_signin: dispatching StartPlaybackSignIn");
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     *auth_waiter_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     crate::actor::dispatch(crate::actor::ActorCommand::StartPlaybackSignIn)?;
-    rx.recv_timeout(std::time::Duration::from_secs(10))
-        .map_err(|_| {
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(url) => {
+            log::info!("start_playback_signin: received auth URL ({} bytes)", url.len());
+            Ok(url)
+        }
+        Err(err) => {
+            log::warn!("start_playback_signin: timed out waiting for playback auth URL: {err}");
             let _ = auth_waiter_slot()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
-            "timed out waiting for Spotify playback authorization URL".to_string()
-        })
+            Err("timed out waiting for Spotify playback authorization URL".to_string())
+        }
+    }
 }
 
 struct BridgeCompanionCallbacks;
@@ -72,8 +97,13 @@ impl CompanionCallbacks for BridgeCompanionCallbacks {
     fn on_submit_redirect(&self, url: &str) -> Result<(), String> {
         let trimmed = url.trim();
         if !trimmed.starts_with("http://127.0.0.1:") && !trimmed.starts_with("/login?") {
+            log::warn!("on_submit_redirect rejected: unexpected URL prefix");
             return Err("Paste the full http://127.0.0.1:... redirect URL from Spotify.".into());
         }
+        log::info!(
+            "on_submit_redirect: forwarding {}",
+            summarize_redirect_url(trimmed)
+        );
         crate::actor::dispatch(crate::actor::ActorCommand::SubmitRedirect {
             url: trimmed.to_string(),
         })
@@ -111,6 +141,44 @@ fn read_jstring(env: &mut Env, s: &JString) -> Option<String> {
     s.try_to_string(env).ok()
 }
 
+struct TeeLogger {
+    inner: android_logger::AndroidLogger,
+}
+
+impl log::Log for TeeLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.inner.enabled(metadata)
+            || crate::log_buffer::should_capture(metadata.level(), metadata.target())
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.inner.enabled(record.metadata()) {
+            self.inner.log(record);
+        }
+        let msg = format!("{}", record.args());
+        crate::log_buffer::record(record.level(), record.target(), &msg);
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
+static LOGGER_INIT: OnceLock<()> = OnceLock::new();
+
+fn init_logging() {
+    LOGGER_INIT.get_or_init(|| {
+        let inner = android_logger::AndroidLogger::new(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Debug)
+                .with_tag("SpotifastATV"),
+        );
+        let logger = TeeLogger { inner };
+        let _ = log::set_boxed_logger(Box::new(logger));
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
     mut unowned_env: EnvUnowned,
@@ -119,11 +187,7 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
     sealer: JObject,
 ) -> jint {
     let outcome = unowned_env.with_env(|env| -> jni::errors::Result<jint> {
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Info)
-                .with_tag("SpotifastATV"),
-        );
+        init_logging();
 
         let vm_opt = env.get_java_vm().ok();
         if let Some(vm) = vm_opt {
@@ -156,13 +220,27 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeInitAndroid(
 
         ensure_rustls_provider();
         spotifast::backend::set_android_auth_url_sink(|url, playback| {
-            if let Some(tx) = auth_waiter_slot()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            {
-                let _ = tx.send(url.clone());
-            }
+            let waiter_present = {
+                let waiter = auth_waiter_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                if let Some(tx) = waiter {
+                    let sent = tx.send(url.clone()).is_ok();
+                    log::info!(
+                        "android_auth_url_sink: playback={playback}, waiter_sent={sent}, url_len={}",
+                        url.len()
+                    );
+                    true
+                } else {
+                    log::info!(
+                        "android_auth_url_sink: playback={playback}, no waiter present, url_len={}",
+                        url.len()
+                    );
+                    false
+                }
+            };
+            let _ = waiter_present;
             if let Some(handle) = companion_slot()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -518,6 +596,46 @@ pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeStartPlayback
             Ok::<jobject, jni::errors::Error>(to_jstring(env, &json.to_string()))
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+// --- Diagnostic Log Export JNI ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeExportLogs(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+) -> jobject {
+    unowned_env
+        .with_env(|env| {
+            let text = crate::log_buffer::export_text();
+            Ok::<jobject, jni::errors::Error>(to_jstring(env, &text))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeClearLogs(
+    _unowned_env: EnvUnowned,
+    _class: JClass,
+) {
+    crate::log_buffer::clear();
+    log::info!("Diagnostic log buffer cleared by user");
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_rocks_spotifast_atv_NativeBridge_nativeLogEvent(
+    mut unowned_env: EnvUnowned,
+    _class: JClass,
+    tag: JString,
+    message: JString,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let t = read_jstring(env, &tag).unwrap_or_else(|| "UI".to_string());
+        let m = read_jstring(env, &message).unwrap_or_default();
+        log::info!("[UI:{t}] {m}");
+        crate::log_buffer::append_external(&t, &m);
+        Ok(())
+    });
 }
 
 // --- Headless TV App Actor JNI ---
