@@ -307,7 +307,7 @@ fn parse_request_line(line: &str, expected_state: &str) -> Result<String> {
 
 /// Parses a full redirected callback URL (such as
 /// `http://127.0.0.1:8989/login?code=...&state=...`) or a bare `/login?...`
-/// path and validates its PKCE `state` using [`parse_request_line`].
+/// path and validates its PKCE `state` using `parse_request_line`.
 pub fn parse_redirect_url(raw_url: &str, expected_state: &str) -> Result<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
