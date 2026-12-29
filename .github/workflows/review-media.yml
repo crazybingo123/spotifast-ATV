@@ -3,8 +3,7 @@ name: Review media
 # Runs on the base branch's copy of the script and reads the pull request
 # through the API, so it never checks out or runs the contributor's code.
 on:
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
